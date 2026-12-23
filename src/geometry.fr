@@ -1,0 +1,568 @@
+//! Axis-aware 2D geometry primitives (`Point`, `Size`, `Edges`, `Line`, `Rect`).
+
+/// Physical coordinate axis (`Horizontal` or `Vertical`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AbsoluteAxis {
+    /// X / inline axis (left-to-right).
+    Horizontal,
+    /// Y / block axis (top-to-bottom).
+    Vertical,
+}
+
+impl AbsoluteAxis {
+    /// Returns the perpendicular axis.
+    #[inline]
+    pub const fn other(self) -> AbsoluteAxis {
+        match self {
+            AbsoluteAxis::Horizontal => AbsoluteAxis::Vertical,
+            AbsoluteAxis::Vertical => AbsoluteAxis::Horizontal,
+        }
+    }
+}
+
+/// Abstract container axis relative to flex or grid orientation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AbstractAxis {
+    /// Primary / inline axis.
+    Inline,
+    /// Secondary / block axis.
+    Block,
+}
+
+impl AbstractAxis {
+    /// Returns the perpendicular abstract axis.
+    #[inline]
+    pub const fn other(self) -> AbstractAxis {
+        match self {
+            AbstractAxis::Inline => AbstractAxis::Block,
+            AbstractAxis::Block => AbstractAxis::Inline,
+        }
+    }
+}
+
+/// A 2D point or per-axis pair `(x, y)`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Point<T> {
+    /// Horizontal component.
+    pub x: T,
+    /// Vertical component.
+    pub y: T,
+}
+
+impl<T> Point<T> {
+    /// Creates a new [`Point`].
+    #[inline]
+    pub const fn new(x: T, y: T) -> Point<T> {
+        Point { x, y }
+    }
+
+    /// Creates a [`Point`] with the same value on both axes.
+    #[inline]
+    pub fn splat(value: T) -> Point<T>
+    where
+        T: Copy,
+    {
+        Point { x: value, y: value }
+    }
+
+    /// Maps both components with `f`.
+    #[inline]
+    pub fn map<U, F: Fn(T) -> U>(self, f: F) -> Point<U> {
+        Point {
+            x: f(self.x),
+            y: f(self.y),
+        }
+    }
+
+    /// Returns the component along `axis`.
+    #[inline]
+    pub fn get(self, axis: AbsoluteAxis) -> T {
+        match axis {
+            AbsoluteAxis::Horizontal => self.x,
+            AbsoluteAxis::Vertical => self.y,
+        }
+    }
+
+    /// Sets the component along `axis`.
+    #[inline]
+    pub fn set(&mut self, axis: AbsoluteAxis, value: T) {
+        match axis {
+            AbsoluteAxis::Horizontal => self.x = value,
+            AbsoluteAxis::Vertical => self.y = value,
+        }
+    }
+}
+
+impl Point<f32> {
+    /// Origin `(0.0, 0.0)`.
+    pub const ZERO: Point<f32> = Point { x: 0.0, y: 0.0 };
+}
+
+/// A 2D extent `(width, height)`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Size<T> {
+    /// Horizontal extent.
+    pub width: T,
+    /// Vertical extent.
+    pub height: T,
+}
+
+impl<T> Size<T> {
+    /// Creates a new [`Size`].
+    #[inline]
+    pub const fn new(width: T, height: T) -> Size<T> {
+        Size { width, height }
+    }
+
+    /// Creates a square [`Size`] with identical width and height.
+    #[inline]
+    pub fn splat(value: T) -> Size<T>
+    where
+        T: Copy,
+    {
+        Size {
+            width: value,
+            height: value,
+        }
+    }
+
+    /// Maps both dimensions with `f`.
+    #[inline]
+    pub fn map<U, F: Fn(T) -> U>(self, f: F) -> Size<U> {
+        Size {
+            width: f(self.width),
+            height: f(self.height),
+        }
+    }
+
+    /// Combines two sizes component-wise using `f`.
+    #[inline]
+    pub fn zip_map<U, R, F: Fn(T, U) -> R>(self, other: Size<U>, f: F) -> Size<R> {
+        Size {
+            width: f(self.width, other.width),
+            height: f(self.height, other.height),
+        }
+    }
+
+    /// Returns the component along `axis`.
+    #[inline]
+    pub fn get(self, axis: AbsoluteAxis) -> T {
+        match axis {
+            AbsoluteAxis::Horizontal => self.width,
+            AbsoluteAxis::Vertical => self.height,
+        }
+    }
+
+    /// Sets the component along `axis`.
+    #[inline]
+    pub fn set(&mut self, axis: AbsoluteAxis, value: T) {
+        match axis {
+            AbsoluteAxis::Horizontal => self.width = value,
+            AbsoluteAxis::Vertical => self.height = value,
+        }
+    }
+
+    /// Returns the main-axis component for a flex row/column container.
+    #[inline]
+    pub fn main(self, is_row: bool) -> T {
+        if is_row { self.width } else { self.height }
+    }
+
+    /// Returns the cross-axis component for a flex row/column container.
+    #[inline]
+    pub fn cross(self, is_row: bool) -> T {
+        if is_row { self.height } else { self.width }
+    }
+
+    /// Constructs a [`Size`] from main-axis and cross-axis values.
+    #[inline]
+    pub fn from_main_cross(is_row: bool, main: T, cross: T) -> Size<T> {
+        if is_row {
+            Size {
+                width: main,
+                height: cross,
+            }
+        } else {
+            Size {
+                width: cross,
+                height: main,
+            }
+        }
+    }
+}
+
+impl Size<f32> {
+    /// Zero size `(0.0, 0.0)`.
+    pub const ZERO: Size<f32> = Size {
+        width: 0.0,
+        height: 0.0,
+    };
+
+    /// Component-wise maximum.
+    #[inline]
+    pub fn max(self, other: Size<f32>) -> Size<f32> {
+        Size {
+            width: self.width.max(other.width),
+            height: self.height.max(other.height),
+        }
+    }
+
+    /// Component-wise addition.
+    #[inline]
+    pub fn add(self, other: Size<f32>) -> Size<f32> {
+        Size {
+            width: self.width + other.width,
+            height: self.height + other.height,
+        }
+    }
+
+    /// Component-wise subtraction.
+    #[inline]
+    pub fn sub(self, other: Size<f32>) -> Size<f32> {
+        Size {
+            width: self.width - other.width,
+            height: self.height - other.height,
+        }
+    }
+
+    /// Clamps negative values to `0.0`.
+    #[inline]
+    pub fn clamp_non_negative(self) -> Size<f32> {
+        Size {
+            width: self.width.max(0.0),
+            height: self.height.max(0.0),
+        }
+    }
+}
+
+impl Size<Option<f32>> {
+    /// Both dimensions unspecified (`None`).
+    pub const NONE: Size<Option<f32>> = Size {
+        width: None,
+        height: None,
+    };
+
+    /// Applies an optional `aspect_ratio` (`width / height`) when exactly one dimension is known.
+    #[inline]
+    pub fn apply_aspect_ratio(self, aspect_ratio: Option<f32>) -> Size<Option<f32>> {
+        match aspect_ratio {
+            Some(ratio) if ratio > 0.0 && ratio.is_finite() => match (self.width, self.height) {
+                (Some(w), None) => Size {
+                    width: Some(w),
+                    height: Some(w / ratio),
+                },
+                (None, Some(h)) => Size {
+                    width: Some(h * ratio),
+                    height: Some(h),
+                },
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+
+    /// Clamps known dimensions against optional `min` and `max` bounds.
+    #[inline]
+    pub fn maybe_clamp(self, min: Size<Option<f32>>, max: Size<Option<f32>>) -> Size<Option<f32>> {
+        Size {
+            width: maybe_clamp(self.width, min.width, max.width),
+            height: maybe_clamp(self.height, min.height, max.height),
+        }
+    }
+
+    /// Unwraps known dimensions or falls back to `other`.
+    #[inline]
+    pub fn unwrap_or(self, other: Size<f32>) -> Size<f32> {
+        Size {
+            width: self.width.unwrap_or(other.width),
+            height: self.height.unwrap_or(other.height),
+        }
+    }
+}
+
+/// Four-sided box values (`top`, `right`, `bottom`, `left`) used for margin, padding, border, and
+/// inset.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Edges<T> {
+    /// Top edge.
+    pub top: T,
+    /// Right edge.
+    pub right: T,
+    /// Bottom edge.
+    pub bottom: T,
+    /// Left edge.
+    pub left: T,
+}
+
+impl<T> Edges<T> {
+    /// Creates [`Edges`] with explicit `top`, `right`, `bottom`, `left` values (CSS order).
+    #[inline]
+    pub const fn new(top: T, right: T, bottom: T, left: T) -> Edges<T> {
+        Edges {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    /// Creates [`Edges`] with the same value on all four sides.
+    #[inline]
+    pub fn all(value: T) -> Edges<T>
+    where
+        T: Copy,
+    {
+        Edges {
+            top: value,
+            right: value,
+            bottom: value,
+            left: value,
+        }
+    }
+
+    /// Creates [`Edges`] with `horizontal` on left/right and `vertical` on top/bottom.
+    #[inline]
+    pub fn xy(horizontal: T, vertical: T) -> Edges<T>
+    where
+        T: Copy,
+    {
+        Edges {
+            top: vertical,
+            right: horizontal,
+            bottom: vertical,
+            left: horizontal,
+        }
+    }
+
+    /// Maps all four edges with `f`.
+    #[inline]
+    pub fn map<U, F: Fn(T) -> U>(self, f: F) -> Edges<U> {
+        Edges {
+            top: f(self.top),
+            right: f(self.right),
+            bottom: f(self.bottom),
+            left: f(self.left),
+        }
+    }
+
+    /// Returns the start edge along `axis` (`left` for horizontal, `top` for vertical).
+    #[inline]
+    pub fn axis_start(self, axis: AbsoluteAxis) -> T {
+        match axis {
+            AbsoluteAxis::Horizontal => self.left,
+            AbsoluteAxis::Vertical => self.top,
+        }
+    }
+
+    /// Returns the end edge along `axis` (`right` for horizontal, `bottom` for vertical).
+    #[inline]
+    pub fn axis_end(self, axis: AbsoluteAxis) -> T {
+        match axis {
+            AbsoluteAxis::Horizontal => self.right,
+            AbsoluteAxis::Vertical => self.bottom,
+        }
+    }
+
+    /// Returns the start edge along a flex main axis (accounts for reverse directions).
+    #[inline]
+    pub fn main_start(self, is_row: bool, is_reverse: bool) -> T {
+        match (is_row, is_reverse) {
+            (true, false) => self.left,
+            (true, true) => self.right,
+            (false, false) => self.top,
+            (false, true) => self.bottom,
+        }
+    }
+
+    /// Returns the end edge along a flex main axis (accounts for reverse directions).
+    #[inline]
+    pub fn main_end(self, is_row: bool, is_reverse: bool) -> T {
+        match (is_row, is_reverse) {
+            (true, false) => self.right,
+            (true, true) => self.left,
+            (false, false) => self.bottom,
+            (false, true) => self.top,
+        }
+    }
+
+    /// Returns the start edge along a flex cross axis.
+    #[inline]
+    pub fn cross_start(self, is_row: bool) -> T {
+        if is_row { self.top } else { self.left }
+    }
+
+    /// Returns the end edge along a flex cross axis.
+    #[inline]
+    pub fn cross_end(self, is_row: bool) -> T {
+        if is_row { self.bottom } else { self.right }
+    }
+}
+
+impl Edges<f32> {
+    /// All four edges equal to `0.0`.
+    pub const ZERO: Edges<f32> = Edges {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// Sum of `left + right`.
+    #[inline]
+    pub fn horizontal_sum(self) -> f32 {
+        self.left + self.right
+    }
+
+    /// Sum of `top + bottom`.
+    #[inline]
+    pub fn vertical_sum(self) -> f32 {
+        self.top + self.bottom
+    }
+
+    /// Sums along both axes as a [`Size<f32>`].
+    #[inline]
+    pub fn sum_axes(self) -> Size<f32> {
+        Size {
+            width: self.left + self.right,
+            height: self.top + self.bottom,
+        }
+    }
+
+    /// Sum along `axis`.
+    #[inline]
+    pub fn axis_sum(self, axis: AbsoluteAxis) -> f32 {
+        match axis {
+            AbsoluteAxis::Horizontal => self.left + self.right,
+            AbsoluteAxis::Vertical => self.top + self.bottom,
+        }
+    }
+
+    /// Component-wise addition.
+    #[inline]
+    pub fn add(self, other: Edges<f32>) -> Edges<f32> {
+        Edges {
+            top: self.top + other.top,
+            right: self.right + other.right,
+            bottom: self.bottom + other.bottom,
+            left: self.left + other.left,
+        }
+    }
+}
+
+/// Start and end values along a single axis (used for CSS Grid line placement).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Line<T> {
+    /// Start line.
+    pub start: T,
+    /// End line.
+    pub end: T,
+}
+
+impl<T> Line<T> {
+    /// Creates a new [`Line`].
+    #[inline]
+    pub const fn new(start: T, end: T) -> Line<T> {
+        Line { start, end }
+    }
+}
+
+/// Axis-aligned rectangle in layout coordinates `(x, y, width, height)`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Rect {
+    /// Left coordinate.
+    pub x: f32,
+    /// Top coordinate.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Zero rectangle at `(0.0, 0.0)`.
+    pub const ZERO: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+
+    /// Creates a new [`Rect`].
+    #[inline]
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Right edge (`x + width`).
+    #[inline]
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    /// Bottom edge (`y + height`).
+    #[inline]
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Returns `true` if `(px, py)` falls inside `[x, x + width) × [y, y + height)`.
+    #[inline]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Option<f32> math helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(crate) fn maybe_min(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, _) => None,
+    }
+}
+
+#[inline]
+pub(crate) fn maybe_max(lhs: Option<f32>, rhs: Option<f32>) -> Option<f32> {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, _) => None,
+    }
+}
+
+#[inline]
+pub(crate) fn maybe_clamp(val: Option<f32>, min: Option<f32>, max: Option<f32>) -> Option<f32> {
+    maybe_max(maybe_min(val, max), min)
+}
+
+#[inline]
+pub(crate) fn f32_clamp_opt(val: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    let mut v = val;
+    if let Some(mx) = max {
+        v = v.min(mx);
+    }
+    if let Some(mn) = min {
+        v = v.max(mn);
+    }
+    v
+}
+
+#[inline]
+pub(crate) fn maybe_add(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    lhs.map(|v| v + rhs)
+}
+
+#[inline]
+pub(crate) fn maybe_sub(lhs: Option<f32>, rhs: f32) -> Option<f32> {
+    lhs.map(|v| v - rhs)
+}

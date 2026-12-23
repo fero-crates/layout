@@ -1,0 +1,71 @@
+//! Demonstrates combining CSS Grid and Flexbox in a responsive application shell.
+
+use layout::prelude::*;
+
+fn main() {
+    let mut tree: LayoutTree<&str> = LayoutTree::new();
+    let mut named_nodes: Vec<(&str, NodeId)> = Vec::new();
+
+    let root = tree.scope_with(
+        Style::grid()
+            .size_px(1280.0, 720.0)
+            .padding_px(12.0)
+            .gap_px(12.0)
+            .grid_columns(vec![track_px(220.0), fr(1.0), track_px(280.0)])
+            .grid_rows(vec![track_px(48.0), fr(1.0), track_px(28.0)]),
+        "root",
+        |t| {
+            let topbar = t.scope_with(
+                Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: Some(AlignItems::Center),
+                    justify_content: Some(JustifyContent::SpaceBetween),
+                    padding: Edges::xy(lp_px(12.0), lp_px(0.0)),
+                    grid_column: Line::from_lines(1, -1),
+                    ..Style::default()
+                },
+                "topbar",
+                |t| {
+                    let logo = t.leaf_with(Style::default().size_px(120.0, 28.0), "logo");
+                    let actions = t.leaf_with(Style::default().size_px(200.0, 28.0), "actions");
+                    named_nodes.push(("logo", logo));
+                    named_nodes.push(("actions", actions));
+                },
+            );
+            let sidebar = t.leaf_with(Style::default(), "sidebar");
+            let viewport = t.leaf_with(Style::default(), "viewport");
+            let inspector = t.leaf_with(Style::default(), "inspector");
+            let statusbar = t.leaf_with(
+                Style {
+                    grid_column: Line::from_lines(1, -1),
+                    ..Style::default()
+                },
+                "statusbar",
+            );
+
+            named_nodes.push(("topbar", topbar));
+            named_nodes.push(("sidebar", sidebar));
+            named_nodes.push(("viewport", viewport));
+            named_nodes.push(("inspector", inspector));
+            named_nodes.push(("statusbar", statusbar));
+        },
+    );
+
+    tree.compute_layout(
+        root,
+        Size::new(
+            AvailableSpace::Definite(1280.0),
+            AvailableSpace::Definite(720.0),
+        ),
+    )
+    .unwrap();
+
+    for (name, id) in named_nodes {
+        let r = tree.layout(id).unwrap().rect();
+        println!(
+            "{:<10} -> x={:>6.1}, y={:>6.1}, w={:>6.1}, h={:>6.1}",
+            name, r.x, r.y, r.width, r.height
+        );
+    }
+}

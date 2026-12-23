@@ -1,0 +1,122 @@
+//! Minimal low-level [`LayoutView`] trait for zero-copy integration with external UI trees
+//! (DOMs, ECS worlds, or retained widget hierarchies).
+
+use crate::{
+    compute,
+    geometry::Size,
+    output::{Layout, LayoutCache, LayoutInput, LayoutOutput},
+    style::{AvailableSpace, Style},
+};
+
+/// Minimal adapter trait allowing any external tree structure to run `layout`'s Flexbox, Grid,
+/// and Block solvers directly without duplicating the tree.
+///
+/// Only five core methods are required (`child_count`, `child_at`, `style`, `layout`, and
+/// `set_layout`). Retained-mode trees that want incremental caching and lossless pixel rounding
+/// can additionally override [`LayoutView::unrounded_layout`],
+/// [`LayoutView::set_unrounded_layout`], [`LayoutView::cache_mut`], and [`LayoutView::measure`].
+pub trait LayoutView {
+    /// Lightweight node handle (`Copy + Eq`).
+    type NodeId: Copy + Eq;
+
+    /// Returns the number of direct children of `node`.
+    fn child_count(&self, node: Self::NodeId) -> usize;
+
+    /// Returns the `index`-th direct child of `node` (`0 <= index < child_count(node)`).
+    fn child_at(&self, node: Self::NodeId, index: usize) -> Self::NodeId;
+
+    /// Returns the CSS [`Style`] of `node`.
+    fn style(&self, node: Self::NodeId) -> &Style;
+
+    /// Returns the stored [`Layout`] of `node`.
+    fn layout(&self, node: Self::NodeId) -> Layout;
+
+    /// Stores the final (rounded when rounding is enabled) [`Layout`] for `node`.
+    fn set_layout(&mut self, node: Self::NodeId, layout: Layout);
+
+    /// Returns the unrounded [`Layout`] of `node` used as input to [`round_layout`].
+    ///
+    /// Defaults to [`LayoutView::layout`]. Retained-mode trees with caching should store unrounded
+    /// layouts separately so re-rounding cached subtrees never accumulates rounding error.
+    #[inline]
+    fn unrounded_layout(&self, node: Self::NodeId) -> Layout {
+        self.layout(node)
+    }
+
+    /// Stores the unrounded [`Layout`] computed by the solver for `node`.
+    ///
+    /// Defaults to [`LayoutView::set_layout`].
+    #[inline]
+    fn set_unrounded_layout(&mut self, node: Self::NodeId, layout: Layout) {
+        self.set_layout(node, layout);
+    }
+
+    /// Returns a mutable reference to `node`'s [`LayoutCache`] if caching is supported.
+    ///
+    /// Defaults to `None` (no caching). Providing a cache is strongly recommended for deeply
+    /// nested Flexbox/Grid trees and incremental retained-mode updates.
+    #[inline]
+    fn cache_mut(&mut self, node: Self::NodeId) -> Option<&mut LayoutCache> {
+        let _ = node;
+        None
+    }
+
+    /// Measures the intrinsic content size of a leaf `node` (e.g. text or replaced element).
+    ///
+    /// Defaults to [`Size::ZERO`].
+    #[inline]
+    fn measure(
+        &mut self,
+        node: Self::NodeId,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> Size<f32> {
+        let _ = (node, known_dimensions, available_space);
+        Size::ZERO
+    }
+}
+
+/// Computes layout for `root` and its entire subtree within `available_space`, optionally applying
+/// error-free pixel rounding when `round` is `true`.
+///
+/// # Examples
+/// ```fero
+/// use layout::prelude::*;
+///
+/// let mut tree: LayoutTree = LayoutTree::new();
+/// let root = tree.new_leaf(Style::default().size_px(100.0, 50.0));
+/// let out = compute_root_layout(
+///     &mut tree,
+///     root,
+///     Size::splat(AvailableSpace::Definite(400.0)),
+///     true,
+/// );
+/// assert_eq!(out.size, Size::new(100.0, 50.0));
+/// ```
+pub fn compute_root_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    root: V::NodeId,
+    available_space: Size<AvailableSpace>,
+    round: bool,
+) -> LayoutOutput {
+    let output = compute::compute_root(view, root, available_space);
+    if round {
+        compute::round_layout(view, root);
+    }
+    output
+}
+
+/// Computes layout for a single `node` given an explicit [`LayoutInput`].
+pub fn compute_node_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+    input: LayoutInput,
+) -> LayoutOutput {
+    compute::compute_cached_layout(view, node, input)
+}
+
+/// Rounds unrounded layouts in the subtree rooted at `root` to integer pixel boundaries without
+/// introducing cumulative drift or 1px gaps between adjacent siblings.
+pub fn round_layout<V: LayoutView + ?Sized>(view: &mut V, root: V::NodeId) {
+    compute::round_layout(view, root);
+}

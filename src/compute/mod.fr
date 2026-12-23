@@ -1,0 +1,548 @@
+//! Layout computation dispatcher, leaf measurement, hidden layout, absolute positioning helpers,
+//! and cumulative pixel rounding.
+
+pub(crate) mod block;
+pub(crate) mod flexbox;
+pub(crate) mod grid;
+
+use crate::{
+    geometry::{Edges, Point, Size, f32_clamp_opt},
+    output::{Layout, LayoutInput, LayoutOutput, RunMode, SizingMode},
+    style::{AlignContent, AlignItems, AvailableSpace, Display, Overflow},
+    view::LayoutView,
+};
+
+/// Entry point for computing layout of a root node and committing its [`Layout`].
+pub(crate) fn compute_root<V: LayoutView + ?Sized>(
+    view: &mut V,
+    root: V::NodeId,
+    available_space: Size<AvailableSpace>,
+) -> LayoutOutput {
+    let parent_size = Size::new(
+        available_space.width.into_option(),
+        available_space.height.into_option(),
+    );
+    let input = LayoutInput {
+        run_mode: RunMode::PerformLayout,
+        sizing_mode: SizingMode::InherentSize,
+        axis: crate::output::RequestedAxis::Both,
+        known_dimensions: Size::NONE,
+        parent_size,
+        available_space,
+        vertical_margins_are_collapsible: (false, false),
+    };
+    let output = compute_cached_layout(view, root, input);
+
+    let style = view.style(root).clone();
+    let padding = style.padding.map(|p| p.resolve_or_zero(parent_size.width));
+    let border = style.border.map(|b| b.resolve_or_zero(parent_size.width));
+    let margin = style.margin.map(|m| m.resolve_or_zero(parent_size.width));
+    let scrollbar_size = style.scrollbar_gutter();
+
+    let root_layout = Layout {
+        order: 0,
+        location: Point::ZERO,
+        size: output.size,
+        content_size: output.content_size,
+        scrollbar_size,
+        border,
+        padding,
+        margin,
+    };
+    view.set_unrounded_layout(root, root_layout);
+    output
+}
+
+/// Computes layout for `node`, checking and populating its [`LayoutCache`] when available.
+pub(crate) fn compute_cached_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+    input: LayoutInput,
+) -> LayoutOutput {
+    if input.run_mode == RunMode::PerformHiddenLayout || view.style(node).display == Display::None {
+        return compute_hidden_layout(view, node);
+    }
+
+    let can_cache = input.sizing_mode == SizingMode::InherentSize;
+    if can_cache {
+        if let Some(cache) = view.cache_mut(node) {
+            if let Some(cached) = cache.get(
+                input.known_dimensions,
+                input.available_space,
+                input.run_mode,
+            ) {
+                return cached;
+            }
+        }
+    }
+
+    let child_count = view.child_count(node);
+    let display = view.style(node).display;
+    let output = if child_count == 0 {
+        compute_leaf_layout(view, node, input)
+    } else {
+        match display {
+            Display::Flex => flexbox::compute_flexbox_layout(view, node, input),
+            Display::Grid => grid::compute_grid_layout(view, node, input),
+            Display::Block => block::compute_block_layout(view, node, input),
+            Display::None => compute_hidden_layout(view, node),
+        }
+    };
+
+    if can_cache {
+        if let Some(cache) = view.cache_mut(node) {
+            cache.store(
+                input.known_dimensions,
+                input.available_space,
+                input.run_mode,
+                output,
+            );
+        }
+    }
+
+    output
+}
+
+/// Recursively zeroes out a `Display::None` node and all its descendants.
+pub(crate) fn compute_hidden_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+) -> LayoutOutput {
+    if let Some(cache) = view.cache_mut(node) {
+        cache.clear();
+    }
+    view.set_unrounded_layout(node, Layout::with_order(0));
+    let count = view.child_count(node);
+    for i in 0..count {
+        let child = view.child_at(node, i);
+        compute_hidden_layout(view, child);
+    }
+    LayoutOutput::HIDDEN
+}
+
+/// Computes layout for a leaf node (zero children), invoking [`LayoutView::measure`] when needed.
+pub(crate) fn compute_leaf_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+    input: LayoutInput,
+) -> LayoutOutput {
+    let parent_w = input.parent_size.width;
+    let (pb, node_size, min_size, max_size, aspect_ratio) = {
+        let style = view.style(node);
+        let padding = style.padding.map(|p| p.resolve_or_zero(parent_w));
+        let border = style.border.map(|b| b.resolve_or_zero(parent_w));
+        let scrollbar = style.scrollbar_gutter();
+        let pb = padding.add(border).sum_axes().add(scrollbar);
+        let aspect_ratio = style.aspect_ratio;
+
+        let (node_size, min_size, max_size) = match input.sizing_mode {
+            SizingMode::ContentSize => (input.known_dimensions, Size::NONE, Size::NONE),
+            SizingMode::InherentSize => {
+                let style_size = style.resolved_size_border_box(input.parent_size, pb);
+                let min_s = style.resolved_min_size_border_box(input.parent_size, pb);
+                let max_s = style.resolved_max_size_border_box(input.parent_size, pb);
+                let merged = Size::new(
+                    input.known_dimensions.width.or(style_size.width),
+                    input.known_dimensions.height.or(style_size.height),
+                )
+                .apply_aspect_ratio(aspect_ratio);
+                (merged, min_s, max_s)
+            }
+        };
+        (pb, node_size, min_size, max_size, aspect_ratio)
+    };
+
+    // Fast path: both dimensions are already known and we don't need to measure content
+    if let (Some(w), Some(h)) = (node_size.width, node_size.height) {
+        let final_w = f32_clamp_opt(w, min_size.width, max_size.width).max(pb.width);
+        let final_h = f32_clamp_opt(h, min_size.height, max_size.height).max(pb.height);
+        let size = Size::new(final_w, final_h);
+        return LayoutOutput::from_sizes_and_baselines(
+            size,
+            Size::ZERO,
+            Point { x: None, y: None },
+        );
+    }
+
+    // Measure intrinsic content size
+    let inner_known = Size::new(
+        node_size.width.map(|w| (w - pb.width).max(0.0)),
+        node_size.height.map(|h| (h - pb.height).max(0.0)),
+    );
+    let inner_avail = Size::new(
+        match node_size.width {
+            Some(w) => AvailableSpace::Definite((w - pb.width).max(0.0)),
+            None => input.available_space.width.sub_or_preserve(pb.width),
+        },
+        match node_size.height {
+            Some(h) => AvailableSpace::Definite((h - pb.height).max(0.0)),
+            None => input.available_space.height.sub_or_preserve(pb.height),
+        },
+    );
+
+    let measured = view.measure(node, inner_known, inner_avail);
+    let content_size = measured.clamp_non_negative();
+
+    let raw_w = node_size.width.unwrap_or(content_size.width + pb.width);
+    let raw_h = node_size.height.unwrap_or(content_size.height + pb.height);
+
+    // Re-apply aspect ratio if only one axis was explicitly constrained
+    let with_ratio = match aspect_ratio {
+        Some(ratio) if ratio > 0.0 && ratio.is_finite() => {
+            match (node_size.width, node_size.height) {
+                (Some(w), None) => Size::new(w, w / ratio),
+                (None, Some(h)) => Size::new(h * ratio, h),
+                (None, None) if content_size.width > 0.0 && content_size.height == 0.0 => {
+                    Size::new(raw_w, raw_w / ratio)
+                }
+                (None, None) if content_size.height > 0.0 && content_size.width == 0.0 => {
+                    Size::new(raw_h * ratio, raw_h)
+                }
+                _ => Size::new(raw_w, raw_h),
+            }
+        }
+        _ => Size::new(raw_w, raw_h),
+    };
+
+    let final_w = f32_clamp_opt(with_ratio.width, min_size.width, max_size.width).max(pb.width);
+    let final_h = f32_clamp_opt(with_ratio.height, min_size.height, max_size.height).max(pb.height);
+
+    LayoutOutput::from_sizes_and_baselines(
+        Size::new(final_w, final_h),
+        content_size,
+        Point { x: None, y: None },
+    )
+}
+
+/// Computes how far a child extends for parent scroll-overflow `content_size`.
+#[inline]
+pub(crate) fn compute_content_size_contribution(
+    location: Point<f32>,
+    size: Size<f32>,
+    child_content_size: Size<f32>,
+    child_overflow: Point<Overflow>,
+) -> Size<f32> {
+    let eff_w = match child_overflow.x {
+        Overflow::Visible => size.width.max(child_content_size.width),
+        _ => size.width,
+    };
+    let eff_h = match child_overflow.y {
+        Overflow::Visible => size.height.max(child_content_size.height),
+        _ => size.height,
+    };
+    Size::new(
+        if eff_w > 0.0 {
+            (location.x + eff_w).max(0.0)
+        } else {
+            0.0
+        },
+        if eff_h > 0.0 {
+            (location.y + eff_h).max(0.0)
+        } else {
+            0.0
+        },
+    )
+}
+
+/// Computes initial offset and inter-item gap increment for `justify-content` / `align-content`.
+pub(crate) fn compute_alignment_offset(
+    free_space: f32,
+    num_items: usize,
+    gap: f32,
+    alignment: AlignContent,
+    is_flex: bool,
+    is_reverse: bool,
+) -> (f32, f32) {
+    if num_items == 0 {
+        return (0.0, gap);
+    }
+
+    // CSS fallback alignment when free_space < 0 or num_items == 1
+    let effective = if free_space <= 0.0 || (num_items == 1 && is_flex) {
+        match alignment {
+            AlignContent::SpaceBetween => AlignContent::FlexStart,
+            AlignContent::SpaceAround | AlignContent::SpaceEvenly => AlignContent::Center,
+            AlignContent::Stretch => AlignContent::FlexStart,
+            other => other,
+        }
+    } else {
+        alignment
+    };
+
+    let fs = free_space;
+    match effective {
+        AlignContent::Start => {
+            if is_reverse {
+                (fs, gap)
+            } else {
+                (0.0, gap)
+            }
+        }
+        AlignContent::End => {
+            if is_reverse {
+                (0.0, gap)
+            } else {
+                (fs, gap)
+            }
+        }
+        AlignContent::FlexStart => (0.0, gap),
+        AlignContent::FlexEnd => (fs, gap),
+        AlignContent::Center => (fs * 0.5, gap),
+        AlignContent::Stretch => (0.0, gap),
+        AlignContent::SpaceBetween => {
+            if num_items > 1 {
+                (0.0, gap + fs / ((num_items - 1) as f32))
+            } else {
+                (0.0, gap)
+            }
+        }
+        AlignContent::SpaceAround => {
+            let step = fs / (num_items as f32);
+            (step * 0.5, gap + step)
+        }
+        AlignContent::SpaceEvenly => {
+            let step = fs / ((num_items + 1) as f32);
+            (step, gap + step)
+        }
+    }
+}
+
+/// Resolves single-item alignment offset within `free_space`.
+#[inline]
+pub(crate) fn align_item_offset(free_space: f32, alignment: AlignItems, is_reverse: bool) -> f32 {
+    match alignment {
+        AlignItems::Start => 0.0,
+        AlignItems::End => free_space,
+        AlignItems::FlexStart | AlignItems::Stretch | AlignItems::Baseline => {
+            if is_reverse {
+                free_space
+            } else {
+                0.0
+            }
+        }
+        AlignItems::FlexEnd => {
+            if is_reverse {
+                0.0
+            } else {
+                free_space
+            }
+        }
+        AlignItems::Center => free_space * 0.5,
+    }
+}
+
+/// Containing block and static-position parameters for laying out a `Position::Absolute` child.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct AbsoluteContext {
+    pub(crate) area_origin: Point<f32>,
+    pub(crate) area_size: Size<f32>,
+    pub(crate) static_pos: Point<f32>,
+    pub(crate) fallback_align_x: AlignItems,
+    pub(crate) fallback_align_y: AlignItems,
+}
+
+/// Lays out a single `Position::Absolute` child against a containing rectangle `(origin, size)`
+/// (typically the parent's padding box, or a grid area for absolute grid items).
+pub(crate) fn layout_absolute_child<V: LayoutView + ?Sized>(
+    view: &mut V,
+    child: V::NodeId,
+    order: u32,
+    ctx: AbsoluteContext,
+) -> Size<f32> {
+    let area_origin = ctx.area_origin;
+    let area_size = ctx.area_size;
+    let static_pos = ctx.static_pos;
+    let fallback_align_x = ctx.fallback_align_x;
+    let fallback_align_y = ctx.fallback_align_y;
+    let style = view.style(child).clone();
+    let parent_size = Size::new(Some(area_size.width), Some(area_size.height));
+    let padding = style.padding.map(|p| p.resolve_or_zero(parent_size.width));
+    let border = style.border.map(|b| b.resolve_or_zero(parent_size.width));
+    let pb = padding.add(border).sum_axes().add(style.scrollbar_gutter());
+
+    let inset_left = style.inset.left.maybe_resolve(Some(area_size.width));
+    let inset_right = style.inset.right.maybe_resolve(Some(area_size.width));
+    let inset_top = style.inset.top.maybe_resolve(Some(area_size.height));
+    let inset_bottom = style.inset.bottom.maybe_resolve(Some(area_size.height));
+
+    let margin_left_opt = style.margin.left.maybe_resolve(Some(area_size.width));
+    let margin_right_opt = style.margin.right.maybe_resolve(Some(area_size.width));
+    let margin_top_opt = style.margin.top.maybe_resolve(Some(area_size.height));
+    let margin_bottom_opt = style.margin.bottom.maybe_resolve(Some(area_size.height));
+
+    let margin_left = margin_left_opt.unwrap_or(0.0);
+    let margin_right = margin_right_opt.unwrap_or(0.0);
+    let margin_top = margin_top_opt.unwrap_or(0.0);
+    let margin_bottom = margin_bottom_opt.unwrap_or(0.0);
+
+    let style_size = style.resolved_size_border_box(parent_size, pb);
+    let min_size = style.resolved_min_size_border_box(parent_size, pb);
+    let max_size = style.resolved_max_size_border_box(parent_size, pb);
+
+    // If both opposite insets are definite and size is Auto, stretch between insets.
+    let known_w = style_size
+        .width
+        .or_else(|| match (inset_left, inset_right) {
+            (Some(l), Some(r)) => {
+                Some((area_size.width - l - r - margin_left - margin_right).max(0.0))
+            }
+            _ => None,
+        });
+    let known_h = style_size
+        .height
+        .or_else(|| match (inset_top, inset_bottom) {
+            (Some(t), Some(b)) => {
+                Some((area_size.height - t - b - margin_top - margin_bottom).max(0.0))
+            }
+            _ => None,
+        });
+
+    let known = Size::new(known_w, known_h)
+        .apply_aspect_ratio(style.aspect_ratio)
+        .maybe_clamp(min_size, max_size);
+
+    let avail = Size::new(
+        AvailableSpace::Definite(area_size.width),
+        AvailableSpace::Definite(area_size.height),
+    );
+
+    let out = compute_cached_layout(
+        view,
+        child,
+        LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: crate::output::RequestedAxis::Both,
+            known_dimensions: known,
+            parent_size,
+            available_space: avail,
+            vertical_margins_are_collapsible: (false, false),
+        },
+    );
+
+    let w = out.size.width;
+    let h = out.size.height;
+
+    // Resolve final margins & x/y coordinates
+    let (final_ml, final_mr, x) = match (inset_left, inset_right) {
+        (Some(l), Some(r)) => {
+            let free = area_size.width - l - r - w;
+            match (margin_left_opt, margin_right_opt) {
+                (None, None) => {
+                    let m = (free * 0.5).max(0.0);
+                    (m, m, area_origin.x + l + m)
+                }
+                (None, Some(mr)) => {
+                    let ml = free - mr;
+                    (ml, mr, area_origin.x + l + ml)
+                }
+                (Some(ml), None) => {
+                    let mr = free - ml;
+                    (ml, mr, area_origin.x + l + ml)
+                }
+                (Some(ml), Some(mr)) => (ml, mr, area_origin.x + l + ml),
+            }
+        }
+        (Some(l), None) => (margin_left, margin_right, area_origin.x + l + margin_left),
+        (None, Some(r)) => (
+            margin_left,
+            margin_right,
+            area_origin.x + area_size.width - r - w - margin_right,
+        ),
+        (None, None) => {
+            let free = area_size.width - w - margin_left - margin_right;
+            let off = align_item_offset(free, fallback_align_x, false);
+            (margin_left, margin_right, static_pos.x + off + margin_left)
+        }
+    };
+
+    let (final_mt, final_mb, y) = match (inset_top, inset_bottom) {
+        (Some(t), Some(b)) => {
+            let free = area_size.height - t - b - h;
+            match (margin_top_opt, margin_bottom_opt) {
+                (None, None) => {
+                    let m = (free * 0.5).max(0.0);
+                    (m, m, area_origin.y + t + m)
+                }
+                (None, Some(mb)) => {
+                    let mt = free - mb;
+                    (mt, mb, area_origin.y + t + mt)
+                }
+                (Some(mt), None) => {
+                    let mb = free - mt;
+                    (mt, mb, area_origin.y + t + mt)
+                }
+                (Some(mt), Some(mb)) => (mt, mb, area_origin.y + t + mt),
+            }
+        }
+        (Some(t), None) => (margin_top, margin_bottom, area_origin.y + t + margin_top),
+        (None, Some(b)) => (
+            margin_top,
+            margin_bottom,
+            area_origin.y + area_size.height - b - h - margin_bottom,
+        ),
+        (None, None) => {
+            let free = area_size.height - h - margin_top - margin_bottom;
+            let off = align_item_offset(free, fallback_align_y, false);
+            (margin_top, margin_bottom, static_pos.y + off + margin_top)
+        }
+    };
+
+    let loc = Point::new(x, y);
+    let final_margin = Edges::new(final_mt, final_mr, final_mb, final_ml);
+    view.set_unrounded_layout(
+        child,
+        Layout {
+            order,
+            location: loc,
+            size: out.size,
+            content_size: out.content_size,
+            scrollbar_size: style.scrollbar_gutter(),
+            border,
+            padding,
+            margin: final_margin,
+        },
+    );
+
+    compute_content_size_contribution(loc, out.size, out.content_size, style.overflow)
+}
+
+/// Rounds unrounded layouts to integer pixels recursively using cumulative parent offsets to
+/// eliminate 1px seams between adjacent siblings.
+pub(crate) fn round_layout<V: LayoutView + ?Sized>(view: &mut V, root: V::NodeId) {
+    round_layout_inner(view, root, 0.0, 0.0);
+}
+
+fn round_layout_inner<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+    cum_x: f32,
+    cum_y: f32,
+) {
+    let unrounded = view.unrounded_layout(node);
+    let abs_x = cum_x + unrounded.location.x;
+    let abs_y = cum_y + unrounded.location.y;
+
+    let mut rounded = unrounded;
+    rounded.location.x = unrounded.location.x.round();
+    rounded.location.y = unrounded.location.y.round();
+    rounded.size.width = ((abs_x + unrounded.size.width).round() - abs_x.round()).max(0.0);
+    rounded.size.height = ((abs_y + unrounded.size.height).round() - abs_y.round()).max(0.0);
+    rounded.content_size.width =
+        ((abs_x + unrounded.content_size.width).round() - abs_x.round()).max(0.0);
+    rounded.content_size.height =
+        ((abs_y + unrounded.content_size.height).round() - abs_y.round()).max(0.0);
+    rounded.scrollbar_size.width = unrounded.scrollbar_size.width.round();
+    rounded.scrollbar_size.height = unrounded.scrollbar_size.height.round();
+    rounded.border = unrounded.border.map(|v| v.round());
+    rounded.padding = unrounded.padding.map(|v| v.round());
+    rounded.margin = unrounded.margin.map(|v| v.round());
+
+    view.set_layout(node, rounded);
+
+    let count = view.child_count(node);
+    for i in 0..count {
+        let child = view.child_at(node, i);
+        round_layout_inner(view, child, abs_x, abs_y);
+    }
+}

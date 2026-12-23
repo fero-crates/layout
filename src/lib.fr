@@ -1,0 +1,97 @@
+//! Fast, zero-dependency CSS Flexbox, Grid, and Block layout engine for Fero — designed to serve
+//! both **immediate-mode UIs** (zero-allocation per-frame tree rebuilding via [`LayoutTree::clear`]
+//! and stack builders) and **retained-mode GUIs** (dirty-flag incremental layout with 9-slot
+//! caching and a minimal [`LayoutView`] adapter trait for zero-copy external trees).
+//!
+//! # Architecture
+//! - **High-level [`LayoutTree`]**: Arena-backed tree with generational [`NodeId`]s supporting:
+//!   - Immediate-mode stack builders ([`LayoutTree::clear`], [`LayoutTree::scope`],
+//!     [`LayoutTree::begin`]/[`LayoutTree::end`], [`LayoutTree::leaf`]).
+//!   - Retained-mode mutations ([`LayoutTree::new_leaf`], [`LayoutTree::new_with_children`],
+//!     [`LayoutTree::set_style`], [`LayoutTree::add_child`], [`LayoutTree::remove`],
+//!     [`LayoutTree::mark_dirty`]).
+//! - **Low-level [`LayoutView`] trait**: Only five required methods (`child_count`, `child_at`,
+//!   `style`, `layout`, `set_layout`) plus optional caching and leaf `measure` hooks so external
+//!   DOM, ECS, or widget trees can invoke [`compute_root_layout`] directly with zero tree
+//!   duplication.
+//! - **Full CSS Coverage**: Flexbox (row/column/reverse, wrap, grow/shrink/basis, align/justify,
+//!   baseline, gap, auto margins, aspect ratio), CSS Grid (`px`/`%`/`fr`/`auto`/`min-content`/
+//!   `max-content`/`fit-content`/`minmax`/`repeat(N | auto-fill | auto-fit)`, explicit & negative
+//!   lines, spanning items, `Row`/`Column`/`Dense` auto-placement), CSS Block (vertical flow,
+//!   margin collapsing, `text-align`), `Position::Absolute`, and error-free cumulative pixel
+//!   rounding.
+//!
+//! # Quick Start
+//! ```fero
+//! use layout::prelude::*;
+//!
+//! let mut tree: LayoutTree = LayoutTree::new();
+//! let mut header = None;
+//! let mut sidebar = None;
+//! let mut content = None;
+//!
+//! let root = tree.scope(
+//!     Style::column()
+//!         .size_px(800.0, 600.0)
+//!         .gap_px(8.0)
+//!         .padding_px(12.0),
+//!     |t| {
+//!         header = Some(t.leaf(Style::default().height(px(48.0))));
+//!         t.scope(Style::row().grow(1.0).gap_px(8.0), |t| {
+//!             sidebar = Some(t.leaf(Style::default().width(px(200.0))));
+//!             content = Some(t.leaf(Style::default().grow(1.0)));
+//!         });
+//!     },
+//! );
+//!
+//! tree.compute_layout(
+//!     root,
+//!     Size::new(
+//!         AvailableSpace::Definite(800.0),
+//!         AvailableSpace::Definite(600.0),
+//!     ),
+//! )
+//! .unwrap();
+//!
+//! let content_rect = tree.layout(content.unwrap()).unwrap().rect();
+//! assert_eq!(content_rect.width, 568.0);
+//! assert_eq!(content_rect.height, 520.0);
+//! ```
+
+#![deny(missing_docs)]
+
+mod compute;
+mod geometry;
+mod output;
+mod style;
+mod tree;
+mod view;
+
+pub use geometry::{AbsoluteAxis, AbstractAxis, Edges, Line, Point, Rect, Size};
+pub use output::{
+    CollapsibleMarginSet, Layout, LayoutCache, LayoutInput, LayoutOutput, RequestedAxis, RunMode,
+    SizingMode,
+};
+pub use style::{
+    AlignContent, AlignItems, AlignSelf, AvailableSpace, BoxSizing, Dimension, Display,
+    FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, JustifyContent,
+    JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, MaxTrackSizing,
+    MinTrackSizing, Overflow, Position, Style, TextAlign, TrackRepeat, TrackSizing, auto, fr,
+    lp_pct, lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto, track_pct,
+    track_px,
+};
+pub use tree::{LayoutError, LayoutTree, NodeId};
+pub use view::{LayoutView, compute_node_layout, compute_root_layout, round_layout};
+
+/// Curated imports for constructing styles, trees, and running layout computation.
+pub mod prelude {
+    pub use crate::{
+        AlignContent, AlignItems, AlignSelf, AvailableSpace, BoxSizing, Dimension, Display, Edges,
+        FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack,
+        JustifyContent, JustifyItems, JustifySelf, Layout, LayoutCache, LayoutError, LayoutTree,
+        LayoutView, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizing, MinTrackSizing,
+        NodeId, Overflow, Point, Position, Rect, Size, Style, TextAlign, TrackRepeat, TrackSizing,
+        auto, compute_root_layout, fr, lp_pct, lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px,
+        repeat, track_auto, track_pct, track_px,
+    };
+}

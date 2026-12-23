@@ -1,0 +1,514 @@
+//! Computed layout results, solver input/output types, and 9-slot layout cache.
+
+use crate::{
+    geometry::{Edges, Point, Rect, Size},
+    style::AvailableSpace,
+};
+
+/// Final computed geometry of a node relative to its parent's border box.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    /// Visual order index among siblings.
+    pub order: u32,
+    /// Top-left position of the node's border box relative to its parent's border box.
+    pub location: Point<f32>,
+    /// Outer border-box size (`width`, `height`).
+    pub size: Size<f32>,
+    /// Unclipped inner content extent (useful for scroll areas).
+    pub content_size: Size<f32>,
+    /// Reserved scrollbar gutter size (`width` = vertical scrollbar, `height` = horizontal
+    /// scrollbar).
+    pub scrollbar_size: Size<f32>,
+    /// Resolved border thicknesses in pixels.
+    pub border: Edges<f32>,
+    /// Resolved padding thicknesses in pixels.
+    pub padding: Edges<f32>,
+    /// Resolved margin thicknesses in pixels.
+    pub margin: Edges<f32>,
+}
+
+impl Layout {
+    /// Creates an empty zero-sized [`Layout`].
+    pub const fn new() -> Layout {
+        Layout {
+            order: 0,
+            location: Point::ZERO,
+            size: Size::ZERO,
+            content_size: Size::ZERO,
+            scrollbar_size: Size::ZERO,
+            border: Edges::ZERO,
+            padding: Edges::ZERO,
+            margin: Edges::ZERO,
+        }
+    }
+
+    /// Creates a [`Layout`] with the given `order` and zero geometry.
+    pub const fn with_order(order: u32) -> Layout {
+        Layout {
+            order,
+            location: Point::ZERO,
+            size: Size::ZERO,
+            content_size: Size::ZERO,
+            scrollbar_size: Size::ZERO,
+            border: Edges::ZERO,
+            padding: Edges::ZERO,
+            margin: Edges::ZERO,
+        }
+    }
+
+    /// Returns the border-box rectangle `(location.x, location.y, size.width, size.height)`.
+    #[inline]
+    pub fn rect(&self) -> Rect {
+        Rect::new(
+            self.location.x,
+            self.location.y,
+            self.size.width,
+            self.size.height,
+        )
+    }
+
+    /// Returns the content-box rectangle inside border and padding (in parent coordinates).
+    #[inline]
+    pub fn content_rect(&self) -> Rect {
+        let left = self.border.left + self.padding.left;
+        let top = self.border.top + self.padding.top;
+        let right = self.border.right + self.padding.right + self.scrollbar_size.width;
+        let bottom = self.border.bottom + self.padding.bottom + self.scrollbar_size.height;
+        Rect::new(
+            self.location.x + left,
+            self.location.y + top,
+            (self.size.width - left - right).max(0.0),
+            (self.size.height - top - bottom).max(0.0),
+        )
+    }
+
+    /// Returns the inner content-box size (`size - border - padding - scrollbar`).
+    #[inline]
+    pub fn content_box_size(&self) -> Size<f32> {
+        let r = self.content_rect();
+        Size::new(r.width, r.height)
+    }
+
+    /// Returns the horizontal and vertical scrollable overflow (`max(0, content_size - box)`).
+    #[inline]
+    pub fn scroll_overflow(&self) -> Size<f32> {
+        let inner = self.content_box_size();
+        Size::new(
+            (self.content_size.width - inner.width).max(0.0),
+            (self.content_size.height - inner.height).max(0.0),
+        )
+    }
+}
+
+/// Whether the solver is only measuring a node's size or computing full child positions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RunMode {
+    /// Perform full layout and write child [`Layout`]s.
+    PerformLayout,
+    /// Compute only this node's size without committing child positions.
+    ComputeSize,
+    /// Node is `Display::None`; zero out geometry.
+    PerformHiddenLayout,
+}
+
+/// Whether the node's own `size`/`min_size`/`max_size` should be respected or bypassed for
+/// intrinsic content sizing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SizingMode {
+    /// Ignore the node's own explicit size/min/max and size purely from content + padding/border.
+    ContentSize,
+    /// Apply normal CSS `size`, `min_size`, `max_size`, and `aspect_ratio`.
+    InherentSize,
+}
+
+/// Which axis the parent requires during a `ComputeSize` pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RequestedAxis {
+    /// Only horizontal size is needed.
+    Horizontal,
+    /// Only vertical size is needed.
+    Vertical,
+    /// Both axes are needed.
+    Both,
+}
+
+/// Inputs passed into a single layout invocation for a node.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LayoutInput {
+    /// Whether to perform full layout or size measurement only.
+    pub run_mode: RunMode,
+    /// Whether to size by inherent styles or pure content.
+    pub sizing_mode: SizingMode,
+    /// Axis requested by parent.
+    pub axis: RequestedAxis,
+    /// Dimensions already resolved by the parent (e.g. stretched cross size or flex target size).
+    pub known_dimensions: Size<Option<f32>>,
+    /// Parent's definite size for resolving percentage values.
+    pub parent_size: Size<Option<f32>>,
+    /// Available space offered to this node by its parent.
+    pub available_space: Size<AvailableSpace>,
+    /// Incoming top margin collapse values (used by Block layout).
+    pub vertical_margins_are_collapsible: (bool, bool),
+}
+
+impl LayoutInput {
+    /// Convenience constructor for a root full-layout pass.
+    pub const fn root(available_space: Size<AvailableSpace>) -> LayoutInput {
+        LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: Size::NONE,
+            parent_size: Size::NONE,
+            available_space,
+            vertical_margins_are_collapsible: (false, false),
+        }
+    }
+}
+
+/// Collapsible margin pair `(positive, negative)` following CSS 2.1 margin collapsing rules.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct CollapsibleMarginSet {
+    /// Largest positive margin participating in the collapse.
+    pub positive: f32,
+    /// Most negative margin participating in the collapse (`<= 0.0`).
+    pub negative: f32,
+}
+
+impl CollapsibleMarginSet {
+    /// Zero collapsible margin.
+    pub const ZERO: CollapsibleMarginSet = CollapsibleMarginSet {
+        positive: 0.0,
+        negative: 0.0,
+    };
+
+    /// Creates a margin set from a single margin value.
+    #[inline]
+    pub fn from_margin(margin: f32) -> CollapsibleMarginSet {
+        if margin >= 0.0 {
+            CollapsibleMarginSet {
+                positive: margin,
+                negative: 0.0,
+            }
+        } else {
+            CollapsibleMarginSet {
+                positive: 0.0,
+                negative: margin,
+            }
+        }
+    }
+
+    /// Collapses a scalar margin into this set.
+    #[inline]
+    pub fn collapse_with_margin(self, margin: f32) -> CollapsibleMarginSet {
+        if margin >= 0.0 {
+            CollapsibleMarginSet {
+                positive: self.positive.max(margin),
+                negative: self.negative,
+            }
+        } else {
+            CollapsibleMarginSet {
+                positive: self.positive,
+                negative: self.negative.min(margin),
+            }
+        }
+    }
+
+    /// Collapses another [`CollapsibleMarginSet`] into this set.
+    #[inline]
+    pub fn collapse_with_set(self, other: CollapsibleMarginSet) -> CollapsibleMarginSet {
+        CollapsibleMarginSet {
+            positive: self.positive.max(other.positive),
+            negative: self.negative.min(other.negative),
+        }
+    }
+
+    /// Resolves the final collapsed margin (`positive + negative`).
+    #[inline]
+    pub fn resolve(self) -> f32 {
+        self.positive + self.negative
+    }
+}
+
+/// Result returned by a single layout invocation for a node.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LayoutOutput {
+    /// Computed border-box size of the node.
+    pub size: Size<f32>,
+    /// Computed inner content extent (for overflow/scrolling).
+    pub content_size: Size<f32>,
+    /// Optional first-baseline offset `(x, y)` from the node's top-left border box.
+    pub first_baselines: Point<Option<f32>>,
+    /// Top collapsible margin (Block layout).
+    pub top_margin: CollapsibleMarginSet,
+    /// Bottom collapsible margin (Block layout).
+    pub bottom_margin: CollapsibleMarginSet,
+    /// Whether top and bottom margins can collapse through this empty block box.
+    pub margins_can_collapse_through: bool,
+}
+
+impl LayoutOutput {
+    /// Zero-sized hidden output.
+    pub const HIDDEN: LayoutOutput = LayoutOutput {
+        size: Size::ZERO,
+        content_size: Size::ZERO,
+        first_baselines: Point { x: None, y: None },
+        top_margin: CollapsibleMarginSet::ZERO,
+        bottom_margin: CollapsibleMarginSet::ZERO,
+        margins_can_collapse_through: false,
+    };
+
+    /// Creates a [`LayoutOutput`] with only outer `size` known.
+    #[inline]
+    pub const fn from_outer_size(size: Size<f32>) -> LayoutOutput {
+        LayoutOutput {
+            size,
+            content_size: Size::ZERO,
+            first_baselines: Point { x: None, y: None },
+            top_margin: CollapsibleMarginSet::ZERO,
+            bottom_margin: CollapsibleMarginSet::ZERO,
+            margins_can_collapse_through: false,
+        }
+    }
+
+    /// Creates a [`LayoutOutput`] with `size`, `content_size`, and `first_baselines`.
+    #[inline]
+    pub const fn from_sizes_and_baselines(
+        size: Size<f32>,
+        content_size: Size<f32>,
+        first_baselines: Point<Option<f32>>,
+    ) -> LayoutOutput {
+        LayoutOutput {
+            size,
+            content_size,
+            first_baselines,
+            top_margin: CollapsibleMarginSet::ZERO,
+            bottom_margin: CollapsibleMarginSet::ZERO,
+            margins_can_collapse_through: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9-slot layout & measurement cache (prevents exponential re-measurement in
+// deeply nested flex/grid trees and enables incremental retained-mode updates)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct CacheEntry<T> {
+    known_dimensions: Size<Option<f32>>,
+    available_space: Size<AvailableSpace>,
+    content: T,
+}
+
+/// Per-node layout cache storing the last full layout result and up to 9 size-measurement
+/// entries indexed by `(known_dimensions, available_space)` shape.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LayoutCache {
+    final_layout_entry: Option<CacheEntry<LayoutOutput>>,
+    measure_entries: [Option<CacheEntry<Size<f32>>>; 9],
+    is_empty: bool,
+}
+
+impl LayoutCache {
+    /// Creates an empty [`LayoutCache`].
+    pub const fn new() -> LayoutCache {
+        LayoutCache {
+            final_layout_entry: None,
+            measure_entries: [None; 9],
+            is_empty: true,
+        }
+    }
+
+    /// Returns `true` if no entries are cached.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    /// Clears all cached entries. Returns `true` if the cache was non-empty before clearing.
+    #[inline]
+    pub fn clear(&mut self) -> bool {
+        if self.is_empty {
+            return false;
+        }
+        self.final_layout_entry = None;
+        self.measure_entries = [None; 9];
+        self.is_empty = true;
+        true
+    }
+
+    /// Computes the slot index (`0..9`) for a size-measurement query.
+    #[inline]
+    fn compute_cache_slot(
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> usize {
+        let has_known_width = known_dimensions.width.is_some();
+        let has_known_height = known_dimensions.height.is_some();
+
+        if has_known_width && has_known_height {
+            return 0;
+        }
+        if has_known_width {
+            return match available_space.height {
+                AvailableSpace::Definite(_) => 1,
+                AvailableSpace::MinContent => 2,
+                AvailableSpace::MaxContent => 3,
+            };
+        }
+        if has_known_height {
+            return match available_space.width {
+                AvailableSpace::Definite(_) => 4,
+                AvailableSpace::MinContent => 5,
+                AvailableSpace::MaxContent => 6,
+            };
+        }
+        match (available_space.width, available_space.height) {
+            (AvailableSpace::MinContent, AvailableSpace::MinContent) => 7,
+            (AvailableSpace::MaxContent, AvailableSpace::MaxContent) => 8,
+            _ => 0,
+        }
+    }
+
+    /// Looks up a cached result matching `(known_dimensions, available_space, run_mode)`.
+    pub fn get(
+        &self,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        run_mode: RunMode,
+    ) -> Option<LayoutOutput> {
+        match run_mode {
+            RunMode::PerformLayout => self.final_layout_entry.and_then(|entry| {
+                let cached = entry.content.size;
+                if (known_dimensions.width == entry.known_dimensions.width
+                    || known_dimensions.width == Some(cached.width))
+                    && (known_dimensions.height == entry.known_dimensions.height
+                        || known_dimensions.height == Some(cached.height))
+                    && (known_dimensions.width.is_some()
+                        || entry
+                            .available_space
+                            .width
+                            .roughly_equal(available_space.width))
+                    && (known_dimensions.height.is_some()
+                        || entry
+                            .available_space
+                            .height
+                            .roughly_equal(available_space.height))
+                {
+                    Some(entry.content)
+                } else {
+                    None
+                }
+            }),
+            RunMode::ComputeSize => {
+                for entry in self.measure_entries.iter().flatten() {
+                    let cached = entry.content;
+                    if (known_dimensions.width == entry.known_dimensions.width
+                        || known_dimensions.width == Some(cached.width))
+                        && (known_dimensions.height == entry.known_dimensions.height
+                            || known_dimensions.height == Some(cached.height))
+                        && (known_dimensions.width.is_some()
+                            || entry
+                                .available_space
+                                .width
+                                .roughly_equal(available_space.width))
+                        && (known_dimensions.height.is_some()
+                            || entry
+                                .available_space
+                                .height
+                                .roughly_equal(available_space.height))
+                    {
+                        return Some(LayoutOutput::from_outer_size(cached));
+                    }
+                }
+                if let Some(entry) = self.final_layout_entry {
+                    let cached = entry.content.size;
+                    if (known_dimensions.width == entry.known_dimensions.width
+                        || known_dimensions.width == Some(cached.width))
+                        && (known_dimensions.height == entry.known_dimensions.height
+                            || known_dimensions.height == Some(cached.height))
+                        && (known_dimensions.width.is_some()
+                            || entry
+                                .available_space
+                                .width
+                                .roughly_equal(available_space.width))
+                        && (known_dimensions.height.is_some()
+                            || entry
+                                .available_space
+                                .height
+                                .roughly_equal(available_space.height))
+                    {
+                        return Some(entry.content);
+                    }
+                }
+                None
+            }
+            RunMode::PerformHiddenLayout => None,
+        }
+    }
+
+    /// Stores a computed [`LayoutOutput`] into the cache.
+    pub fn store(
+        &mut self,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        run_mode: RunMode,
+        output: LayoutOutput,
+    ) {
+        match run_mode {
+            RunMode::PerformLayout => {
+                self.is_empty = false;
+                self.final_layout_entry = Some(CacheEntry {
+                    known_dimensions,
+                    available_space,
+                    content: output,
+                });
+            }
+            RunMode::ComputeSize => {
+                self.is_empty = false;
+                let slot = LayoutCache::compute_cache_slot(known_dimensions, available_space);
+                self.measure_entries[slot] = Some(CacheEntry {
+                    known_dimensions,
+                    available_space,
+                    content: output.size,
+                });
+            }
+            RunMode::PerformHiddenLayout => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsible_margin_set_resolves_positive_and_negative() {
+        let m = CollapsibleMarginSet::from_margin(20.0)
+            .collapse_with_margin(35.0)
+            .collapse_with_margin(-12.0)
+            .collapse_with_margin(-5.0);
+        assert_eq!(m.positive, 35.0);
+        assert_eq!(m.negative, -12.0);
+        assert_eq!(m.resolve(), 23.0);
+    }
+
+    #[test]
+    fn layout_cache_hits_and_clears() {
+        let mut cache = LayoutCache::new();
+        assert!(cache.is_empty());
+        let avail = Size::new(
+            AvailableSpace::Definite(300.0),
+            AvailableSpace::Definite(200.0),
+        );
+        let out = LayoutOutput::from_outer_size(Size::new(120.0, 40.0));
+        cache.store(Size::NONE, avail, RunMode::ComputeSize, out);
+        assert!(!cache.is_empty());
+        let hit = cache.get(Size::NONE, avail, RunMode::ComputeSize).unwrap();
+        assert_eq!(hit.size, Size::new(120.0, 40.0));
+        assert!(cache.clear());
+        assert!(cache.is_empty());
+        assert!(!cache.clear());
+    }
+}

@@ -1,0 +1,805 @@
+use layout::prelude::*;
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+fn assert_rect(r: Rect, x: f32, y: f32, w: f32, h: f32) {
+    assert!(
+        approx(r.x, x) && approx(r.y, y) && approx(r.width, w) && approx(r.height, h),
+        "expected Rect({}, {}, {}, {}), got Rect({}, {}, {}, {})",
+        x,
+        y,
+        w,
+        h,
+        r.x,
+        r.y,
+        r.width,
+        r.height
+    );
+}
+
+fn definite(w: f32, h: f32) -> Size<AvailableSpace> {
+    Size::new(AvailableSpace::Definite(w), AvailableSpace::Definite(h))
+}
+
+// ===========================================================================
+// Flexbox Tests
+// ===========================================================================
+
+#[test]
+fn flex_row_grow_gap_and_padding() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().width(px(100.0)));
+    let b = tree.new_leaf(Style::default().grow(1.0));
+    let c = tree.new_leaf(Style::default().grow(2.0));
+    let root = tree
+        .new_with_children(
+            Style::row()
+                .size_px(440.0, 120.0)
+                .padding_px(10.0)
+                .gap_px(10.0),
+            &[a, b, c],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(440.0, 120.0)).unwrap();
+
+    // Inner width = 440 - 20 = 420. Gaps = 20. Remaining after a(100) = 300 -> b=100, c=200.
+    assert_rect(tree.layout(root).unwrap().rect(), 0.0, 0.0, 440.0, 120.0);
+    assert_rect(tree.layout(a).unwrap().rect(), 10.0, 10.0, 100.0, 100.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 120.0, 10.0, 100.0, 100.0);
+    assert_rect(tree.layout(c).unwrap().rect(), 230.0, 10.0, 200.0, 100.0);
+}
+
+#[test]
+fn flex_shrink_with_min_size_freezing() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style {
+        size: Size::new(px(200.0), px(50.0)),
+        min_size: Size::new(px(150.0), auto()),
+        flex_shrink: 1.0,
+        ..Style::default()
+    });
+    let b = tree.new_leaf(Style {
+        size: Size::new(px(200.0), px(50.0)),
+        flex_shrink: 1.0,
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(Style::row().size_px(250.0, 50.0), &[a, b])
+        .unwrap();
+
+    tree.compute_layout(root, definite(250.0, 50.0)).unwrap();
+
+    // Total basis = 400 in 250px -> a freezes at min_size 150, b shrinks to 100.
+    assert_rect(tree.layout(a).unwrap().rect(), 0.0, 0.0, 150.0, 50.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 150.0, 0.0, 100.0, 50.0);
+}
+
+#[test]
+fn flex_justify_content_modes() {
+    let modes = [
+        (JustifyContent::FlexStart, [0.0, 50.0, 100.0]),
+        (JustifyContent::FlexEnd, [150.0, 200.0, 250.0]),
+        (JustifyContent::Center, [75.0, 125.0, 175.0]),
+        (JustifyContent::SpaceBetween, [0.0, 125.0, 250.0]),
+        (JustifyContent::SpaceAround, [25.0, 125.0, 225.0]),
+        (JustifyContent::SpaceEvenly, [38.0, 125.0, 213.0]),
+    ];
+
+    for (mode, expected_xs) in modes {
+        let mut tree: LayoutTree = LayoutTree::new();
+        let a = tree.new_leaf(Style::default().size_px(50.0, 20.0));
+        let b = tree.new_leaf(Style::default().size_px(50.0, 20.0));
+        let c = tree.new_leaf(Style::default().size_px(50.0, 20.0));
+        let root = tree
+            .new_with_children(Style::row().size_px(300.0, 40.0).justify(mode), &[a, b, c])
+            .unwrap();
+        tree.compute_layout(root, definite(300.0, 40.0)).unwrap();
+
+        let xs = [
+            tree.layout(a).unwrap().location.x,
+            tree.layout(b).unwrap().location.x,
+            tree.layout(c).unwrap().location.x,
+        ];
+        for i in 0..3 {
+            assert!(
+                (xs[i] - expected_xs[i]).abs() <= 1.0,
+                "mode {:?} item {}: expected {}, got {}",
+                mode,
+                i,
+                expected_xs[i],
+                xs[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn flex_row_reverse_and_column_reverse() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().size_px(40.0, 20.0));
+    let b = tree.new_leaf(Style::default().size_px(60.0, 20.0));
+    let root = tree
+        .new_with_children(
+            Style {
+                flex_direction: FlexDirection::RowReverse,
+                size: Size::new(px(200.0), px(40.0)),
+                ..Style::default()
+            },
+            &[a, b],
+        )
+        .unwrap();
+    tree.compute_layout(root, definite(200.0, 40.0)).unwrap();
+
+    // RowReverse starts from right edge: a at [160..200], b at [100..160]
+    assert_rect(tree.layout(a).unwrap().rect(), 160.0, 0.0, 40.0, 20.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 100.0, 0.0, 60.0, 20.0);
+
+    // RowReverse + FlexEnd packs at left edge: b at [0..60], a at [60..100]
+    tree.set_style(
+        root,
+        Style {
+            flex_direction: FlexDirection::RowReverse,
+            justify_content: Some(JustifyContent::FlexEnd),
+            size: Size::new(px(200.0), px(40.0)),
+            ..Style::default()
+        },
+    )
+    .unwrap();
+    tree.compute_layout(root, definite(200.0, 40.0)).unwrap();
+    assert_rect(tree.layout(a).unwrap().rect(), 60.0, 0.0, 40.0, 20.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 0.0, 0.0, 60.0, 20.0);
+
+    // ColumnReverse starts from bottom edge
+    let mut ctree: LayoutTree = LayoutTree::new();
+    let c1 = ctree.new_leaf(Style::default().size_px(40.0, 30.0));
+    let c2 = ctree.new_leaf(Style::default().size_px(40.0, 50.0));
+    let croot = ctree
+        .new_with_children(
+            Style {
+                flex_direction: FlexDirection::ColumnReverse,
+                size: Size::new(px(100.0), px(200.0)),
+                ..Style::default()
+            },
+            &[c1, c2],
+        )
+        .unwrap();
+    ctree.compute_layout(croot, definite(100.0, 200.0)).unwrap();
+    assert_rect(ctree.layout(c1).unwrap().rect(), 0.0, 170.0, 40.0, 30.0);
+    assert_rect(ctree.layout(c2).unwrap().rect(), 0.0, 120.0, 40.0, 50.0);
+}
+
+#[test]
+fn flex_wrap_reverse_and_scroll_overflow() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().size_px(80.0, 30.0));
+    let b = tree.new_leaf(Style::default().size_px(80.0, 30.0));
+    let c = tree.new_leaf(Style::default().size_px(80.0, 30.0));
+    let root = tree
+        .new_with_children(
+            Style {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::WrapReverse,
+                align_content: Some(AlignContent::FlexStart),
+                size: Size::new(px(170.0), px(100.0)),
+                ..Style::default()
+            },
+            &[a, b, c],
+        )
+        .unwrap();
+    tree.compute_layout(root, definite(170.0, 100.0)).unwrap();
+
+    // WrapReverse + FlexStart: first line sits at bottom (y=70), second line above it (y=40)
+    assert_rect(tree.layout(a).unwrap().rect(), 0.0, 70.0, 80.0, 30.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 80.0, 70.0, 80.0, 30.0);
+    assert_rect(tree.layout(c).unwrap().rect(), 0.0, 40.0, 80.0, 30.0);
+
+    // Overflow::Scroll reserves scrollbar gutter and reports scroll_overflow
+    let mut stree: LayoutTree = LayoutTree::new();
+    let tall = stree.new_leaf(Style::default().size_px(100.0, 300.0).shrink(0.0));
+    let sroot = stree
+        .new_with_children(
+            Style {
+                flex_direction: FlexDirection::Column,
+                overflow: Point::new(Overflow::Visible, Overflow::Scroll),
+                scrollbar_width: 12.0,
+                size: Size::new(px(200.0), px(100.0)),
+                ..Style::default()
+            },
+            &[tall],
+        )
+        .unwrap();
+    stree.compute_layout(sroot, definite(200.0, 100.0)).unwrap();
+    let rl = stree.layout(sroot).unwrap();
+    assert_eq!(rl.scrollbar_size.width, 12.0);
+    assert_eq!(rl.content_box_size().width, 188.0);
+    assert_eq!(rl.scroll_overflow().height, 200.0);
+}
+
+#[test]
+fn grid_column_flow_absolute_and_intrinsic_tracks() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().size_px(40.0, 30.0));
+    let b = tree.new_leaf(Style::default().size_px(60.0, 30.0));
+    let c = tree.new_leaf(Style::default().size_px(50.0, 30.0));
+    let abs = tree.new_leaf(Style {
+        position: Position::Absolute,
+        grid_column: Line::from_lines(2, 3),
+        grid_row: Line::from_lines(1, 3),
+        inset: Edges::all(lpa_px(4.0)),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(
+            Style::grid()
+                .size_px(200.0, 100.0)
+                .grid_columns(vec![track_auto(), fr(1.0)])
+                .grid_rows(vec![track_px(50.0), track_px(50.0)])
+                .grid_auto_flow(GridAutoFlow::Column),
+            &[a, b, c, abs],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(200.0, 100.0)).unwrap();
+
+    // Column flow: a=(r0,c0), b=(r1,c0), c=(r0,c1). Col 0 auto width = max(40, 60) = 60; Col 1 fr =
+    // 140.
+    assert_rect(tree.layout(a).unwrap().rect(), 0.0, 0.0, 40.0, 30.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 0.0, 50.0, 60.0, 30.0);
+    assert_rect(tree.layout(c).unwrap().rect(), 60.0, 0.0, 50.0, 30.0);
+    // Absolute child placed in col 2 (x=60..200) and rows 1..3 (y=0..100) with inset 4px
+    assert_rect(tree.layout(abs).unwrap().rect(), 64.0, 4.0, 132.0, 92.0);
+}
+
+#[test]
+fn block_negative_margin_collapse_and_text_align() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style {
+        display: Display::Block,
+        size: Size::new(px(80.0), px(20.0)),
+        margin: Edges::new(lpa_px(0.0), lpa_px(0.0), lpa_px(30.0), lpa_px(0.0)),
+        ..Style::default()
+    });
+    let b = tree.new_leaf(Style {
+        display: Display::Block,
+        size: Size::new(px(80.0), px(20.0)),
+        margin: Edges::new(lpa_px(-10.0), lpa_px(0.0), lpa_px(0.0), lpa_px(0.0)),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(
+            Style {
+                display: Display::Block,
+                text_align: TextAlign::Right,
+                size: Size::new(px(200.0), auto()),
+                ..Style::default()
+            },
+            &[a, b],
+        )
+        .unwrap();
+
+    tree.compute_layout(
+        root,
+        Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent),
+    )
+    .unwrap();
+
+    // Right-aligned inside 200px -> x = 120; collapsed margin = 30 + (-10) = 20 -> b.y = 40
+    assert_rect(tree.layout(a).unwrap().rect(), 120.0, 0.0, 80.0, 20.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 120.0, 40.0, 80.0, 20.0);
+    assert_rect(tree.layout(root).unwrap().rect(), 0.0, 0.0, 200.0, 60.0);
+}
+
+#[test]
+fn flex_wrap_multiline_and_align_content() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let items: Vec<NodeId> = (0..4)
+        .map(|_| tree.new_leaf(Style::default().size_px(80.0, 30.0)))
+        .collect();
+    let root = tree
+        .new_with_children(
+            Style {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                size: Size::new(px(180.0), px(120.0)),
+                gap: Size::new(lp_px(10.0), lp_px(10.0)),
+                align_content: Some(AlignContent::SpaceBetween),
+                ..Style::default()
+            },
+            &items,
+        )
+        .unwrap();
+    tree.compute_layout(root, definite(180.0, 120.0)).unwrap();
+
+    // Line 0: items 0, 1 at y=0; Line 1: items 2, 3 at y=90 (120 - 30)
+    assert_rect(tree.layout(items[0]).unwrap().rect(), 0.0, 0.0, 80.0, 30.0);
+    assert_rect(tree.layout(items[1]).unwrap().rect(), 90.0, 0.0, 80.0, 30.0);
+    assert_rect(tree.layout(items[2]).unwrap().rect(), 0.0, 90.0, 80.0, 30.0);
+    assert_rect(
+        tree.layout(items[3]).unwrap().rect(),
+        90.0,
+        90.0,
+        80.0,
+        30.0,
+    );
+}
+
+#[test]
+fn flex_auto_margins_and_align_self() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let left = tree.new_leaf(Style::default().size_px(60.0, 24.0));
+    let right = tree.new_leaf(Style {
+        size: Size::new(px(60.0), px(24.0)),
+        margin: Edges::new(lpa_auto(), lpa_px(0.0), lpa_auto(), lpa_auto()),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(
+            Style::row()
+                .size_px(300.0, 100.0)
+                .align(AlignItems::FlexStart),
+            &[left, right],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(300.0, 100.0)).unwrap();
+
+    assert_rect(tree.layout(left).unwrap().rect(), 0.0, 0.0, 60.0, 24.0);
+    // `right` pushed all the way right by margin-left: auto and centered vertically by top/bottom
+    // auto
+    assert_rect(tree.layout(right).unwrap().rect(), 240.0, 38.0, 60.0, 24.0);
+}
+
+#[test]
+fn flex_aspect_ratio_and_content_box() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let ratio_item = tree.new_leaf(Style {
+        size: Size::new(px(160.0), auto()),
+        aspect_ratio: Some(2.0),
+        ..Style::default()
+    });
+    let cbox_item = tree.new_leaf(Style {
+        box_sizing: BoxSizing::ContentBox,
+        size: Size::new(px(100.0), px(40.0)),
+        padding: Edges::all(lp_px(10.0)),
+        border: Edges::all(lp_px(2.0)),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(
+            Style::row()
+                .size_px(400.0, 200.0)
+                .align(AlignItems::FlexStart),
+            &[ratio_item, cbox_item],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(400.0, 200.0)).unwrap();
+
+    assert_rect(
+        tree.layout(ratio_item).unwrap().rect(),
+        0.0,
+        0.0,
+        160.0,
+        80.0,
+    );
+    // ContentBox: outer width = 100 + 20 + 4 = 124, outer height = 40 + 20 + 4 = 64
+    assert_rect(
+        tree.layout(cbox_item).unwrap().rect(),
+        160.0,
+        0.0,
+        124.0,
+        64.0,
+    );
+}
+
+#[test]
+fn flex_absolute_and_display_none() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let hidden = tree.new_leaf(Style {
+        display: Display::None,
+        size: Size::new(px(100.0), px(100.0)),
+        ..Style::default()
+    });
+    let flow = tree.new_leaf(Style::default().size_px(80.0, 40.0));
+    let abs_stretch = tree.new_leaf(Style {
+        position: Position::Absolute,
+        inset: Edges::new(lpa_px(10.0), lpa_px(20.0), lpa_px(10.0), lpa_px(20.0)),
+        ..Style::default()
+    });
+    let abs_centered = tree.new_leaf(Style {
+        position: Position::Absolute,
+        size: Size::new(px(50.0), px(30.0)),
+        inset: Edges::all(lpa_px(0.0)),
+        margin: Edges::all(lpa_auto()),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(
+            Style::row()
+                .size_px(200.0, 100.0)
+                .align(AlignItems::FlexStart),
+            &[hidden, flow, abs_stretch, abs_centered],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(200.0, 100.0)).unwrap();
+
+    assert_rect(tree.layout(hidden).unwrap().rect(), 0.0, 0.0, 0.0, 0.0);
+    assert_rect(tree.layout(flow).unwrap().rect(), 0.0, 0.0, 80.0, 40.0);
+    assert_rect(
+        tree.layout(abs_stretch).unwrap().rect(),
+        20.0,
+        10.0,
+        160.0,
+        80.0,
+    );
+    assert_rect(
+        tree.layout(abs_centered).unwrap().rect(),
+        75.0,
+        35.0,
+        50.0,
+        30.0,
+    );
+}
+
+#[test]
+fn pixel_rounding_has_no_gaps() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().grow(1.0));
+    let b = tree.new_leaf(Style::default().grow(1.0));
+    let c = tree.new_leaf(Style::default().grow(1.0));
+    let root = tree
+        .new_with_children(Style::row().size_px(100.0, 30.0), &[a, b, c])
+        .unwrap();
+
+    tree.compute_layout(root, definite(100.0, 30.0)).unwrap();
+
+    let ra = tree.layout(a).unwrap().rect();
+    let rb = tree.layout(b).unwrap().rect();
+    let rc = tree.layout(c).unwrap().rect();
+    assert_eq!(ra.x, 0.0);
+    assert_eq!(ra.right(), rb.x);
+    assert_eq!(rb.right(), rc.x);
+    assert_eq!(rc.right(), 100.0);
+    assert_eq!(ra.width + rb.width + rc.width, 100.0);
+}
+
+// ===========================================================================
+// CSS Grid Tests
+// ===========================================================================
+
+#[test]
+fn grid_fixed_and_fr_tracks_with_span() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let header = tree.new_leaf(Style {
+        grid_column: Line::from_lines(1, -1),
+        ..Style::default()
+    });
+    let sidebar = tree.new_leaf(Style::default());
+    let main = tree.new_leaf(Style::default());
+
+    let root = tree
+        .new_with_children(
+            Style::grid()
+                .size_px(510.0, 310.0)
+                .gap_px(10.0)
+                .grid_columns(vec![track_px(100.0), fr(1.0)])
+                .grid_rows(vec![track_px(50.0), fr(1.0)]),
+            &[header, sidebar, main],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(510.0, 310.0)).unwrap();
+
+    // Columns: 100px + 10px gap + 400px = 510px
+    // Rows: 50px + 10px gap + 250px = 310px
+    assert_rect(tree.layout(header).unwrap().rect(), 0.0, 0.0, 510.0, 50.0);
+    assert_rect(
+        tree.layout(sidebar).unwrap().rect(),
+        0.0,
+        60.0,
+        100.0,
+        250.0,
+    );
+    assert_rect(tree.layout(main).unwrap().rect(), 110.0, 60.0, 400.0, 250.0);
+}
+
+#[test]
+fn grid_repeat_and_dense_auto_placement() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default());
+    let wide = tree.new_leaf(Style {
+        grid_column: Line::span(2),
+        ..Style::default()
+    });
+    let fill_hole = tree.new_leaf(Style::default());
+
+    let root = tree
+        .new_with_children(
+            Style::grid()
+                .size_px(200.0, 100.0)
+                .grid_columns(vec![repeat(TrackRepeat::Count(2), vec![TrackSizing::fr(1.0)])])
+                .grid_rows(vec![repeat(TrackRepeat::Count(2), vec![TrackSizing::px(50.0)])])
+                .grid_auto_flow(GridAutoFlow::RowDense),
+            &[a, wide, fill_hole],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(200.0, 100.0)).unwrap();
+
+    // `a` -> (row 0, col 0); `wide` (span 2) -> (row 1, col 0..2); `fill_hole` backfills (row 0,
+    // col 1)!
+    assert_rect(tree.layout(a).unwrap().rect(), 0.0, 0.0, 100.0, 50.0);
+    assert_rect(tree.layout(wide).unwrap().rect(), 0.0, 50.0, 200.0, 50.0);
+    assert_rect(
+        tree.layout(fill_hole).unwrap().rect(),
+        100.0,
+        0.0,
+        100.0,
+        50.0,
+    );
+}
+
+#[test]
+fn grid_auto_fit_and_intrinsic_tracks() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let a = tree.new_leaf(Style::default().size_px(60.0, 40.0));
+    let b = tree.new_leaf(Style::default().size_px(60.0, 40.0));
+
+    let root = tree
+        .new_with_children(
+            Style::grid()
+                .size_px(400.0, 80.0)
+                .grid_columns(
+                    vec![repeat(
+                    TrackRepeat::AutoFit,
+                    vec![TrackSizing::minmax(
+                        MinTrackSizing::Px(80.0),
+                        MaxTrackSizing::Fr(1.0),
+                    )],
+                )],
+                )
+                .grid_rows(vec![track_auto()]),
+            &[a, b],
+        )
+        .unwrap();
+
+    tree.compute_layout(root, definite(400.0, 80.0)).unwrap();
+
+    // 400px fits 5 tracks of 80px, but AutoFit collapses 3 empty tracks so 2 occupied tracks
+    // expand to 200px each!
+    assert_rect(tree.layout(a).unwrap().rect(), 0.0, 0.0, 60.0, 40.0);
+    assert_rect(tree.layout(b).unwrap().rect(), 200.0, 0.0, 60.0, 40.0);
+}
+
+// ===========================================================================
+// CSS Block Tests
+// ===========================================================================
+
+#[test]
+fn block_vertical_stack_margin_collapse_and_centering() {
+    let mut tree: LayoutTree = LayoutTree::new();
+    let first = tree.new_leaf(Style {
+        display: Display::Block,
+        size: Size::new(px(100.0), px(40.0)),
+        margin: Edges::new(lpa_px(10.0), lpa_auto(), lpa_px(25.0), lpa_auto()),
+        ..Style::default()
+    });
+    let second = tree.new_leaf(Style {
+        display: Display::Block,
+        size: Size::new(auto(), px(30.0)),
+        margin: Edges::new(lpa_px(15.0), lpa_px(10.0), lpa_px(10.0), lpa_px(10.0)),
+        ..Style::default()
+    });
+    let root = tree
+        .new_with_children(Style::block().width(px(200.0)), &[first, second])
+        .unwrap();
+
+    tree.compute_layout(
+        root,
+        Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent),
+    )
+    .unwrap();
+
+    // `first` centered horizontally at x=50, y=10 (top margin)
+    assert_rect(tree.layout(first).unwrap().rect(), 50.0, 10.0, 100.0, 40.0);
+    // Margin between first(bottom=25) and second(top=15) collapses to max(25, 15) = 25 -> y = 10 +
+    // 40 + 25 = 75
+    assert_rect(tree.layout(second).unwrap().rect(), 10.0, 75.0, 180.0, 30.0);
+    // Total block height = 10 + 40 + 25 + 30 + 10 = 115
+    assert_rect(tree.layout(root).unwrap().rect(), 0.0, 0.0, 200.0, 115.0);
+}
+
+// ===========================================================================
+// Leaf Measurement (Wrapped Text), IMGUI Mode, Retained Caching & LayoutView
+// ===========================================================================
+
+#[test]
+fn wrapped_text_measurement_in_flexbox_and_grid() {
+    // Simple monospace text model: 10px per char, 20px line height, wraps to available width.
+    let mut tree: LayoutTree<usize> = LayoutTree::new();
+    let label = tree.new_leaf_with(Style::default(), 25usize); // 25 chars = 250px single line
+    let root = tree
+        .new_with_children(Style::column().width(px(100.0)).padding_px(0.0), &[label])
+        .unwrap();
+
+    tree.compute_layout_with_measure(root, definite(100.0, 400.0), |known, avail, _, data, _| {
+        let chars = *data.unwrap_or(&mut 0);
+        let char_w = 10.0f32;
+        let line_h = 20.0f32;
+        let max_w = known.width.or_else(|| avail.width.into_option());
+        let width = max_w.map_or(chars as f32 * char_w, |mw| (chars as f32 * char_w).min(mw));
+        let chars_per_line = ((width / char_w).floor() as usize).max(1);
+        let lines = (chars + chars_per_line - 1) / chars_per_line;
+        Size::new(width, lines as f32 * line_h)
+    })
+    .unwrap();
+
+    // In 100px width: 10 chars/line -> 3 lines -> 100x60
+    assert_rect(tree.layout(label).unwrap().rect(), 0.0, 0.0, 100.0, 60.0);
+    assert_rect(tree.layout(root).unwrap().rect(), 0.0, 0.0, 100.0, 60.0);
+}
+
+#[test]
+fn imgui_clear_and_stack_builder_invalidates_old_ids() {
+    let mut tree: LayoutTree = LayoutTree::new();
+
+    // Frame 1
+    let mut old_btn = None;
+    let root1 = tree.scope(Style::row().size_px(200.0, 40.0), |t| {
+        old_btn = Some(t.leaf(Style::default().grow(1.0)));
+    });
+    tree.compute_layout(root1, definite(200.0, 40.0)).unwrap();
+    assert_rect(
+        tree.layout(old_btn.unwrap()).unwrap().rect(),
+        0.0,
+        0.0,
+        200.0,
+        40.0,
+    );
+
+    // Frame 2: zero-alloc reset
+    tree.clear();
+    assert!(tree.is_empty());
+    assert!(tree.layout(old_btn.unwrap()).is_err());
+
+    let mut left = None;
+    let mut right = None;
+    let root2 = tree.scope(Style::row().size_px(200.0, 40.0), |t| {
+        left = Some(t.leaf(Style::default().grow(1.0)));
+        right = Some(t.leaf(Style::default().grow(1.0)));
+    });
+    tree.compute_layout(root2, definite(200.0, 40.0)).unwrap();
+    assert_rect(
+        tree.layout(left.unwrap()).unwrap().rect(),
+        0.0,
+        0.0,
+        100.0,
+        40.0,
+    );
+    assert_rect(
+        tree.layout(right.unwrap()).unwrap().rect(),
+        100.0,
+        0.0,
+        100.0,
+        40.0,
+    );
+}
+
+#[test]
+fn retained_mode_dirty_cache_skips_clean_subtree() {
+    let mut tree: LayoutTree<u32> = LayoutTree::new();
+    let clean_leaf = tree.new_leaf_with(Style::default().height(px(30.0)), 1);
+    let dirty_leaf = tree.new_leaf_with(Style::default().height(px(30.0)), 2);
+    let root = tree
+        .new_with_children(
+            Style::column().size_px(200.0, 100.0),
+            &[clean_leaf, dirty_leaf],
+        )
+        .unwrap();
+
+    let mut clean_measures = 0usize;
+    let mut dirty_measures = 0usize;
+
+    tree.compute_layout_with_measure(root, definite(200.0, 100.0), |_, _, _, data, _| {
+        match data.copied() {
+            Some(1) => clean_measures += 1,
+            Some(2) => dirty_measures += 1,
+            _ => {}
+        }
+        Size::new(50.0, 30.0)
+    })
+    .unwrap();
+    assert!(!tree.dirty(clean_leaf).unwrap());
+
+    // Mutate only `dirty_leaf`
+    tree.set_style(dirty_leaf, Style::default().height(px(50.0)))
+        .unwrap();
+    assert!(!tree.dirty(clean_leaf).unwrap());
+    assert!(tree.dirty(dirty_leaf).unwrap());
+    assert!(tree.dirty(root).unwrap());
+
+    let prev_clean = clean_measures;
+    tree.compute_layout_with_measure(root, definite(200.0, 100.0), |_, _, _, data, _| {
+        match data.copied() {
+            Some(1) => clean_measures += 1,
+            Some(2) => dirty_measures += 1,
+            _ => {}
+        }
+        Size::new(50.0, 30.0)
+    })
+    .unwrap();
+
+    assert_eq!(clean_measures, prev_clean);
+    assert_rect(
+        tree.layout(dirty_leaf).unwrap().rect(),
+        0.0,
+        30.0,
+        200.0,
+        50.0,
+    );
+}
+
+#[test]
+fn custom_external_tree_via_minimal_layout_view() {
+    struct ExternalNode {
+        style: Style,
+        children: Vec<usize>,
+        layout: Layout,
+    }
+
+    struct ExternalDom {
+        nodes: Vec<ExternalNode>,
+    }
+
+    impl LayoutView for ExternalDom {
+        type NodeId = usize;
+
+        fn child_count(&self, node: usize) -> usize {
+            self.nodes[node].children.len()
+        }
+
+        fn child_at(&self, node: usize, index: usize) -> usize {
+            self.nodes[node].children[index]
+        }
+
+        fn style(&self, node: usize) -> &Style {
+            &self.nodes[node].style
+        }
+
+        fn layout(&self, node: usize) -> Layout {
+            self.nodes[node].layout
+        }
+
+        fn set_layout(&mut self, node: usize, layout: Layout) {
+            self.nodes[node].layout = layout;
+        }
+    }
+
+    let mut dom = ExternalDom {
+        nodes: vec![
+            ExternalNode {
+                style: Style::row().size_px(300.0, 60.0).gap_px(10.0),
+                children: vec![1, 2],
+                layout: Layout::new(),
+            },
+            ExternalNode {
+                style: Style::default().width(px(90.0)),
+                children: Vec::new(),
+                layout: Layout::new(),
+            },
+            ExternalNode {
+                style: Style::default().grow(1.0),
+                children: Vec::new(),
+                layout: Layout::new(),
+            },
+        ],
+    };
+
+    compute_root_layout(&mut dom, 0, definite(300.0, 60.0), true);
+    assert_rect(dom.nodes[1].layout.rect(), 0.0, 0.0, 90.0, 60.0);
+    assert_rect(dom.nodes[2].layout.rect(), 100.0, 0.0, 200.0, 60.0);
+}

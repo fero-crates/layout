@@ -1,0 +1,1169 @@
+//! CSS layout style types, sizing units, and ergonomic builder helpers covering Flexbox,
+//! CSS Grid, Block, and Absolute positioning.
+
+use crate::geometry::{AbsoluteAxis, Edges, Line, Point, Size};
+
+// ---------------------------------------------------------------------------
+// Sizing Units & Available Space
+// ---------------------------------------------------------------------------
+
+/// A fixed pixel length or percentage (`0.0..=1.0`, where `0.5` means `50%`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LengthPercentage {
+    /// Fixed length in logical pixels.
+    Px(f32),
+    /// Percentage of the containing block's dimension (`0.5` = `50%`).
+    Percent(f32),
+}
+
+impl Default for LengthPercentage {
+    #[inline]
+    fn default() -> LengthPercentage {
+        LengthPercentage::Px(0.0)
+    }
+}
+
+impl LengthPercentage {
+    /// Zero length (`0px`).
+    pub const ZERO: LengthPercentage = LengthPercentage::Px(0.0);
+
+    /// Resolves against an optional parent basis dimension, returning `None` if a percentage
+    /// cannot be resolved against an indefinite parent.
+    #[inline]
+    pub fn maybe_resolve(self, basis: Option<f32>) -> Option<f32> {
+        match self {
+            LengthPercentage::Px(v) => Some(v),
+            LengthPercentage::Percent(p) => basis.map(|b| b * p),
+        }
+    }
+
+    /// Resolves against an optional parent basis dimension, falling back to `0.0` if indefinite.
+    #[inline]
+    pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
+        self.maybe_resolve(basis).unwrap_or(0.0)
+    }
+}
+
+/// A fixed pixel length, percentage (`0.0..=1.0`), or `Auto`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LengthPercentageAuto {
+    /// Fixed length in logical pixels.
+    Px(f32),
+    /// Percentage of the containing block's dimension (`0.5` = `50%`).
+    Percent(f32),
+    /// Automatically computed by the layout algorithm.
+    Auto,
+}
+
+impl Default for LengthPercentageAuto {
+    #[inline]
+    fn default() -> LengthPercentageAuto {
+        LengthPercentageAuto::Auto
+    }
+}
+
+impl LengthPercentageAuto {
+    /// Zero length (`0px`).
+    pub const ZERO: LengthPercentageAuto = LengthPercentageAuto::Px(0.0);
+
+    /// Returns `true` if `self` is [`LengthPercentageAuto::Auto`].
+    #[inline]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, LengthPercentageAuto::Auto)
+    }
+
+    /// Resolves against an optional parent basis dimension, returning `None` for `Auto` or
+    /// unresolvable percentages.
+    #[inline]
+    pub fn maybe_resolve(self, basis: Option<f32>) -> Option<f32> {
+        match self {
+            LengthPercentageAuto::Px(v) => Some(v),
+            LengthPercentageAuto::Percent(p) => basis.map(|b| b * p),
+            LengthPercentageAuto::Auto => None,
+        }
+    }
+
+    /// Resolves against an optional parent basis dimension, falling back to `0.0`.
+    #[inline]
+    pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
+        self.maybe_resolve(basis).unwrap_or(0.0)
+    }
+}
+
+/// A CSS dimension (`Px`, `Percent`, or `Auto`) used for `size`, `min_size`, `max_size`, and
+/// `flex_basis`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Dimension {
+    /// Fixed length in logical pixels.
+    Px(f32),
+    /// Percentage of the containing block's dimension (`0.5` = `50%`).
+    Percent(f32),
+    /// Automatically sized from content or container rules.
+    Auto,
+}
+
+impl Default for Dimension {
+    #[inline]
+    fn default() -> Dimension {
+        Dimension::Auto
+    }
+}
+
+impl Dimension {
+    /// Zero dimension (`0px`).
+    pub const ZERO: Dimension = Dimension::Px(0.0);
+
+    /// Returns `true` if `self` is [`Dimension::Auto`].
+    #[inline]
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Dimension::Auto)
+    }
+
+    /// Resolves against an optional parent basis dimension.
+    #[inline]
+    pub fn maybe_resolve(self, basis: Option<f32>) -> Option<f32> {
+        match self {
+            Dimension::Px(v) => Some(v),
+            Dimension::Percent(p) => basis.map(|b| b * p),
+            Dimension::Auto => None,
+        }
+    }
+
+    /// Resolves against an optional parent basis dimension, falling back to `0.0`.
+    #[inline]
+    pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
+        self.maybe_resolve(basis).unwrap_or(0.0)
+    }
+}
+
+/// Available space constraint along one axis passed from parent to child.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum AvailableSpace {
+    /// Definite available space in logical pixels.
+    Definite(f32),
+    /// Shrink-wrap to the minimum non-overflowing intrinsic size.
+    MinContent,
+    /// Expand to the maximum intrinsic size without unnecessary wrapping.
+    MaxContent,
+}
+
+impl Default for AvailableSpace {
+    #[inline]
+    fn default() -> AvailableSpace {
+        AvailableSpace::MaxContent
+    }
+}
+
+impl AvailableSpace {
+    /// Returns the inner pixel length if [`AvailableSpace::Definite`].
+    #[inline]
+    pub fn into_option(self) -> Option<f32> {
+        match self {
+            AvailableSpace::Definite(v) => Some(v),
+            AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+        }
+    }
+
+    /// Returns `true` if `self` is [`AvailableSpace::Definite`].
+    #[inline]
+    pub const fn is_definite(self) -> bool {
+        matches!(self, AvailableSpace::Definite(_))
+    }
+
+    /// Returns `true` if `self` is [`AvailableSpace::MinContent`].
+    #[inline]
+    pub const fn is_min_content(self) -> bool {
+        matches!(self, AvailableSpace::MinContent)
+    }
+
+    /// Returns `true` if `self` is [`AvailableSpace::MaxContent`].
+    #[inline]
+    pub const fn is_max_content(self) -> bool {
+        matches!(self, AvailableSpace::MaxContent)
+    }
+
+    /// Subtracts `amount` when definite, clamping at `0.0`.
+    #[inline]
+    pub fn sub_or_preserve(self, amount: f32) -> AvailableSpace {
+        match self {
+            AvailableSpace::Definite(v) => AvailableSpace::Definite((v - amount).max(0.0)),
+            other => other,
+        }
+    }
+
+    /// Maps a definite pixel value with `f`, leaving `MinContent`/`MaxContent` untouched.
+    #[inline]
+    pub fn map_definite<F: FnOnce(f32) -> f32>(self, f: F) -> AvailableSpace {
+        match self {
+            AvailableSpace::Definite(v) => AvailableSpace::Definite(f(v)),
+            other => other,
+        }
+    }
+
+    /// Returns `true` if two `AvailableSpace` values match within floating-point tolerance.
+    #[inline]
+    pub(crate) fn roughly_equal(self, other: AvailableSpace) -> bool {
+        match (self, other) {
+            (AvailableSpace::Definite(a), AvailableSpace::Definite(b)) => (a - b).abs() < 1e-4,
+            (AvailableSpace::MinContent, AvailableSpace::MinContent) => true,
+            (AvailableSpace::MaxContent, AvailableSpace::MaxContent) => true,
+            _ => false,
+        }
+    }
+}
+
+impl From<Option<f32>> for AvailableSpace {
+    #[inline]
+    fn from(val: Option<f32>) -> AvailableSpace {
+        val.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite)
+    }
+}
+
+impl From<f32> for AvailableSpace {
+    #[inline]
+    fn from(val: f32) -> AvailableSpace {
+        AvailableSpace::Definite(val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core CSS Enums
+// ---------------------------------------------------------------------------
+
+/// Layout algorithm used to arrange a node's children.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Display {
+    /// CSS Block layout (vertical flow with margin collapsing).
+    Block,
+    /// CSS Flexbox layout (default).
+    #[default]
+    Flex,
+    /// CSS Grid layout.
+    Grid,
+    /// Element and its subtree are excluded from layout and sized to zero.
+    None,
+}
+
+/// Whether `size`, `min_size`, and `max_size` apply to the border box or content box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoxSizing {
+    /// Dimensions include padding and border (default, matching Taffy and modern UI conventions).
+    #[default]
+    BorderBox,
+    /// Dimensions specify only the inner content box; padding and border are added outside.
+    ContentBox,
+}
+
+/// Positioning scheme for a node.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Position {
+    /// Participates in normal flow; `inset` offsets the box after layout.
+    #[default]
+    Relative,
+    /// Removed from normal flow and positioned against its parent's padding box using `inset`.
+    Absolute,
+}
+
+/// Overflow behavior along one axis.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Overflow {
+    /// Content overflows visibly without creating a scroll container.
+    #[default]
+    Visible,
+    /// Content is clipped without creating a scroll container.
+    Clip,
+    /// Content is clipped and creates a scroll container (automatic minimum size becomes `0`).
+    Hidden,
+    /// Content is clipped, creates a scroll container, and reserves `scrollbar_width`.
+    Scroll,
+}
+
+impl Overflow {
+    /// Returns `true` if this overflow mode establishes a scroll container (`Hidden` or `Scroll`).
+    #[inline]
+    pub const fn is_scroll_container(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll)
+    }
+}
+
+/// Legacy block-level horizontal alignment (`text-align` on block containers).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// Default alignment (align to start).
+    #[default]
+    Auto,
+    /// Align block children to the left edge.
+    Left,
+    /// Align block children to the right edge.
+    Right,
+    /// Center block children horizontally.
+    Center,
+}
+
+/// Primary axis and direction for a Flexbox container.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlexDirection {
+    /// Main axis horizontal, left-to-right (default).
+    #[default]
+    Row,
+    /// Main axis vertical, top-to-bottom.
+    Column,
+    /// Main axis horizontal, right-to-left.
+    RowReverse,
+    /// Main axis vertical, bottom-to-top.
+    ColumnReverse,
+}
+
+impl FlexDirection {
+    /// Returns `true` for `Row` and `RowReverse`.
+    #[inline]
+    pub const fn is_row(self) -> bool {
+        matches!(self, FlexDirection::Row | FlexDirection::RowReverse)
+    }
+
+    /// Returns `true` for `Column` and `ColumnReverse`.
+    #[inline]
+    pub const fn is_column(self) -> bool {
+        matches!(self, FlexDirection::Column | FlexDirection::ColumnReverse)
+    }
+
+    /// Returns `true` for `RowReverse` and `ColumnReverse`.
+    #[inline]
+    pub const fn is_reverse(self) -> bool {
+        matches!(
+            self,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        )
+    }
+
+    /// Returns the physical main axis.
+    #[inline]
+    pub const fn main_axis(self) -> AbsoluteAxis {
+        if self.is_row() {
+            AbsoluteAxis::Horizontal
+        } else {
+            AbsoluteAxis::Vertical
+        }
+    }
+
+    /// Returns the physical cross axis.
+    #[inline]
+    pub const fn cross_axis(self) -> AbsoluteAxis {
+        self.main_axis().other()
+    }
+}
+
+/// Wrapping behavior for Flexbox lines.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlexWrap {
+    /// Single flex line; items shrink or overflow rather than wrapping (default).
+    #[default]
+    NoWrap,
+    /// Wrap items onto multiple lines in normal cross-axis order.
+    Wrap,
+    /// Wrap items onto multiple lines in reversed cross-axis order.
+    WrapReverse,
+}
+
+/// Cross-axis item alignment (`align-items`, `align-self`, `justify-items`, `justify-self`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlignItems {
+    /// Pack items to the start edge.
+    Start,
+    /// Pack items to the end edge.
+    End,
+    /// Pack items to the flex-start edge (flips under `WrapReverse`).
+    FlexStart,
+    /// Pack items to the flex-end edge (flips under `WrapReverse`).
+    FlexEnd,
+    /// Center items along the axis.
+    Center,
+    /// Align items along their first baseline (Flexbox).
+    Baseline,
+    /// Stretch `Auto`-sized items to fill the line or grid area.
+    Stretch,
+}
+
+/// Alias for [`AlignItems`] when used for `align-self`.
+pub type AlignSelf = AlignItems;
+/// Alias for [`AlignItems`] when used for `justify-items`.
+pub type JustifyItems = AlignItems;
+/// Alias for [`AlignItems`] when used for `justify-self`.
+pub type JustifySelf = AlignItems;
+
+/// Space distribution along an axis (`align-content` and `justify-content`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlignContent {
+    /// Pack items/tracks to the start edge.
+    Start,
+    /// Pack items/tracks to the end edge.
+    End,
+    /// Pack items/tracks to the flex-start edge.
+    FlexStart,
+    /// Pack items/tracks to the flex-end edge.
+    FlexEnd,
+    /// Pack items/tracks to the center.
+    Center,
+    /// Stretch lines/tracks to fill available space.
+    Stretch,
+    /// Equal gaps between items/tracks, none at outer edges.
+    SpaceBetween,
+    /// Equal gaps between items/tracks and at outer edges.
+    SpaceEvenly,
+    /// Equal space on each side of every item/track (outer edges get half a gap).
+    SpaceAround,
+}
+
+/// Alias for [`AlignContent`] when used for `justify-content`.
+pub type JustifyContent = AlignContent;
+
+// ---------------------------------------------------------------------------
+// CSS Grid Types
+// ---------------------------------------------------------------------------
+
+/// Auto-placement flow direction and packing mode for CSS Grid.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GridAutoFlow {
+    /// Place auto items row by row (default).
+    #[default]
+    Row,
+    /// Place auto items column by column.
+    Column,
+    /// Place auto items row by row, backfilling earlier holes.
+    RowDense,
+    /// Place auto items column by column, backfilling earlier holes.
+    ColumnDense,
+}
+
+impl GridAutoFlow {
+    /// Returns `true` if `RowDense` or `ColumnDense`.
+    #[inline]
+    pub const fn is_dense(self) -> bool {
+        matches!(self, GridAutoFlow::RowDense | GridAutoFlow::ColumnDense)
+    }
+
+    /// Returns `true` if primary auto-placement fills rows (`Row` or `RowDense`).
+    #[inline]
+    pub const fn is_row(self) -> bool {
+        matches!(self, GridAutoFlow::Row | GridAutoFlow::RowDense)
+    }
+}
+
+/// Minimum sizing function for a CSS Grid track.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum MinTrackSizing {
+    /// Fixed pixel length.
+    Px(f32),
+    /// Percentage of the grid container's inner size (`0.5` = `50%`).
+    Percent(f32),
+    /// Automatic minimum size.
+    #[default]
+    Auto,
+    /// Minimum intrinsic content size (`min-content`).
+    MinContent,
+    /// Maximum intrinsic content size (`max-content`).
+    MaxContent,
+}
+
+impl MinTrackSizing {
+    /// Returns `true` if this minimum sizing function is intrinsic (`Auto`, `MinContent`,
+    /// `MaxContent`).
+    #[inline]
+    pub const fn is_intrinsic(self) -> bool {
+        matches!(
+            self,
+            MinTrackSizing::Auto | MinTrackSizing::MinContent | MinTrackSizing::MaxContent
+        )
+    }
+
+    /// Resolves a fixed/percentage minimum against an optional container inner size.
+    #[inline]
+    pub fn definite_value(self, parent_size: Option<f32>) -> Option<f32> {
+        match self {
+            MinTrackSizing::Px(v) => Some(v.max(0.0)),
+            MinTrackSizing::Percent(p) => parent_size.map(|s| (s * p).max(0.0)),
+            _ => None,
+        }
+    }
+}
+
+/// Maximum sizing function for a CSS Grid track.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum MaxTrackSizing {
+    /// Fixed pixel length.
+    Px(f32),
+    /// Percentage of the grid container's inner size (`0.5` = `50%`).
+    Percent(f32),
+    /// Automatic maximum size.
+    #[default]
+    Auto,
+    /// Minimum intrinsic content size (`min-content`).
+    MinContent,
+    /// Maximum intrinsic content size (`max-content`).
+    MaxContent,
+    /// Flexible fraction of remaining space (`fr` unit).
+    Fr(f32),
+    /// `fit-content(<limit>)`: expands up to content size capped by the limit.
+    FitContent(LengthPercentage),
+}
+
+impl MaxTrackSizing {
+    /// Returns `true` if this maximum sizing function is a flexible `fr` unit.
+    #[inline]
+    pub const fn is_flexible(self) -> bool {
+        matches!(self, MaxTrackSizing::Fr(_))
+    }
+
+    /// Returns the flex factor if `Fr(f)`, or `0.0` otherwise.
+    #[inline]
+    pub fn flex_factor(self) -> f32 {
+        match self {
+            MaxTrackSizing::Fr(f) => f.max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Returns `true` if intrinsic (`Auto`, `MinContent`, `MaxContent`, `FitContent`).
+    #[inline]
+    pub const fn is_intrinsic(self) -> bool {
+        matches!(
+            self,
+            MaxTrackSizing::Auto
+                | MaxTrackSizing::MinContent
+                | MaxTrackSizing::MaxContent
+                | MaxTrackSizing::FitContent(_)
+        )
+    }
+
+    /// Resolves a definite fixed/percentage limit against an optional container inner size.
+    #[inline]
+    pub fn definite_value(self, parent_size: Option<f32>) -> Option<f32> {
+        match self {
+            MaxTrackSizing::Px(v) => Some(v.max(0.0)),
+            MaxTrackSizing::Percent(p) => parent_size.map(|s| (s * p).max(0.0)),
+            _ => None,
+        }
+    }
+}
+
+/// A `(min, max)` track sizing function pair for a single CSS Grid track.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TrackSizing {
+    /// Minimum sizing function.
+    pub min: MinTrackSizing,
+    /// Maximum sizing function.
+    pub max: MaxTrackSizing,
+}
+
+impl Default for TrackSizing {
+    #[inline]
+    fn default() -> TrackSizing {
+        TrackSizing::auto()
+    }
+}
+
+impl TrackSizing {
+    /// Creates a `minmax(min, max)` track sizing function.
+    #[inline]
+    pub const fn minmax(min: MinTrackSizing, max: MaxTrackSizing) -> TrackSizing {
+        TrackSizing { min, max }
+    }
+
+    /// `auto` track (`minmax(auto, auto)`).
+    #[inline]
+    pub const fn auto() -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::Auto,
+            max: MaxTrackSizing::Auto,
+        }
+    }
+
+    /// Fixed pixel track (`minmax(px, px)`).
+    #[inline]
+    pub const fn px(val: f32) -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::Px(val),
+            max: MaxTrackSizing::Px(val),
+        }
+    }
+
+    /// Percentage track (`minmax(pct, pct)`).
+    #[inline]
+    pub const fn percent(val: f32) -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::Percent(val),
+            max: MaxTrackSizing::Percent(val),
+        }
+    }
+
+    /// Flexible `fr` track (`minmax(auto, Nfr)` per CSS Grid spec).
+    #[inline]
+    pub const fn fr(val: f32) -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::Auto,
+            max: MaxTrackSizing::Fr(val),
+        }
+    }
+
+    /// `min-content` track.
+    #[inline]
+    pub const fn min_content() -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::MinContent,
+            max: MaxTrackSizing::MinContent,
+        }
+    }
+
+    /// `max-content` track.
+    #[inline]
+    pub const fn max_content() -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::MaxContent,
+            max: MaxTrackSizing::MaxContent,
+        }
+    }
+
+    /// `fit-content(limit)` track.
+    #[inline]
+    pub const fn fit_content(limit: LengthPercentage) -> TrackSizing {
+        TrackSizing {
+            min: MinTrackSizing::Auto,
+            max: MaxTrackSizing::FitContent(limit),
+        }
+    }
+}
+
+/// Repetition count for CSS Grid `repeat(...)` track definitions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TrackRepeat {
+    /// Repeat an exact number of times.
+    Count(u16),
+    /// Repeat as many times as fit in the container without overflowing (keeping empty tracks).
+    AutoFill,
+    /// Same as `AutoFill`, collapsing empty trailing tracks after placement.
+    AutoFit,
+}
+
+/// A single entry in `grid_template_rows` or `grid_template_columns`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    /// A single non-repeating track.
+    Single(TrackSizing),
+    /// A `repeat(repetition, tracks)` group.
+    Repeat(TrackRepeat, Vec<TrackSizing>),
+}
+
+impl From<TrackSizing> for GridTrack {
+    #[inline]
+    fn from(track: TrackSizing) -> GridTrack {
+        GridTrack::Single(track)
+    }
+}
+
+/// CSS Grid line placement for an item's start or end line.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GridPlacement {
+    /// Automatically placed by the grid auto-placement algorithm.
+    #[default]
+    Auto,
+    /// Explicit 1-based grid line index (negative indices count backward from the end of the
+    /// explicit grid; `0` is treated as `Auto` per CSS Grid).
+    Line(i16),
+    /// Span `n` tracks (`n >= 1`).
+    Span(u16),
+}
+
+impl Line<GridPlacement> {
+    /// Both start and end set to [`GridPlacement::Auto`].
+    pub const AUTO: Line<GridPlacement> = Line {
+        start: GridPlacement::Auto,
+        end: GridPlacement::Auto,
+    };
+
+    /// Creates a placement starting at explicit 1-based line `start` with auto end (1 track).
+    #[inline]
+    pub const fn line(start: i16) -> Line<GridPlacement> {
+        Line {
+            start: GridPlacement::Line(start),
+            end: GridPlacement::Auto,
+        }
+    }
+
+    /// Creates a placement spanning `count` tracks from an automatic start position.
+    #[inline]
+    pub const fn span(count: u16) -> Line<GridPlacement> {
+        Line {
+            start: GridPlacement::Span(count),
+            end: GridPlacement::Auto,
+        }
+    }
+
+    /// Creates a placement from explicit line `start` to explicit line `end`.
+    #[inline]
+    pub const fn from_lines(start: i16, end: i16) -> Line<GridPlacement> {
+        Line {
+            start: GridPlacement::Line(start),
+            end: GridPlacement::Line(end),
+        }
+    }
+}
+
+/// Container-level CSS Grid track templates and auto-placement rules.
+///
+/// Stored behind `Option<Box<GridTemplate>>` on [`Style`] so non-grid (Flexbox / Block / IMGUI)
+/// nodes pay zero heap allocations and minimal memory overhead.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTemplate {
+    /// Explicit row track definitions (`grid-template-rows`).
+    pub template_rows: Vec<GridTrack>,
+    /// Explicit column track definitions (`grid-template-columns`).
+    pub template_columns: Vec<GridTrack>,
+    /// Implicit row track sizing functions (`grid-auto-rows`).
+    pub auto_rows: Vec<TrackSizing>,
+    /// Implicit column track sizing functions (`grid-auto-columns`).
+    pub auto_columns: Vec<TrackSizing>,
+    /// Auto-placement direction and density (`grid-auto-flow`).
+    pub auto_flow: GridAutoFlow,
+}
+
+// ---------------------------------------------------------------------------
+// Complete Node Style
+// ---------------------------------------------------------------------------
+
+/// Complete CSS layout style for a node, covering all properties supported by Flexbox, CSS Grid,
+/// Block, and Absolute layout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    /// Layout mode (`Flex`, `Grid`, `Block`, or `None`).
+    pub display: Display,
+    /// Box sizing model (`BorderBox` or `ContentBox`).
+    pub box_sizing: BoxSizing,
+    /// Overflow behavior along `(x, y)`.
+    pub overflow: Point<Overflow>,
+    /// Scrollbar gutter width in pixels when `overflow` is [`Overflow::Scroll`].
+    pub scrollbar_width: f32,
+    /// Positioning scheme (`Relative` or `Absolute`).
+    pub position: Position,
+    /// Position offsets (`top`, `right`, `bottom`, `left`).
+    pub inset: Edges<LengthPercentageAuto>,
+    /// Preferred outer/content size (`width`, `height`).
+    pub size: Size<Dimension>,
+    /// Minimum size constraint.
+    pub min_size: Size<Dimension>,
+    /// Maximum size constraint.
+    pub max_size: Size<Dimension>,
+    /// Preferred `width / height` ratio.
+    pub aspect_ratio: Option<f32>,
+    /// Outer margin (`top`, `right`, `bottom`, `left`).
+    pub margin: Edges<LengthPercentageAuto>,
+    /// Inner padding (`top`, `right`, `bottom`, `left`).
+    pub padding: Edges<LengthPercentage>,
+    /// Border thickness (`top`, `right`, `bottom`, `left`).
+    pub border: Edges<LengthPercentage>,
+    /// Default cross-axis alignment for children (`align-items`).
+    pub align_items: Option<AlignItems>,
+    /// Per-item cross-axis alignment override (`align-self`).
+    pub align_self: Option<AlignSelf>,
+    /// Default inline-axis alignment for grid children (`justify-items`).
+    pub justify_items: Option<JustifyItems>,
+    /// Per-item inline-axis alignment override in grid (`justify-self`).
+    pub justify_self: Option<JustifySelf>,
+    /// Multi-line cross-axis / block-axis track distribution (`align-content`).
+    pub align_content: Option<AlignContent>,
+    /// Main-axis / inline-axis distribution (`justify-content`).
+    pub justify_content: Option<JustifyContent>,
+    /// Gutters between items/tracks (`width` = column gap, `height` = row gap).
+    pub gap: Size<LengthPercentage>,
+    /// Block-level horizontal alignment (`text-align`).
+    pub text_align: TextAlign,
+    /// Flexbox main axis direction (`flex-direction`).
+    pub flex_direction: FlexDirection,
+    /// Flexbox wrapping mode (`flex-wrap`).
+    pub flex_wrap: FlexWrap,
+    /// Flexbox grow factor (`flex-grow`).
+    pub flex_grow: f32,
+    /// Flexbox shrink factor (`flex-shrink`, defaults to `1.0`).
+    pub flex_shrink: f32,
+    /// Flexbox initial main size (`flex-basis`).
+    pub flex_basis: Dimension,
+    /// Grid item row placement (`grid-row`).
+    pub grid_row: Line<GridPlacement>,
+    /// Grid item column placement (`grid-column`).
+    pub grid_column: Line<GridPlacement>,
+    /// Optional container-level CSS Grid template definition (`None` for non-grid nodes).
+    pub grid: Option<Box<GridTemplate>>,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style {
+            display: Display::Flex,
+            box_sizing: BoxSizing::BorderBox,
+            overflow: Point::splat(Overflow::Visible),
+            scrollbar_width: 0.0,
+            position: Position::Relative,
+            inset: Edges::all(LengthPercentageAuto::Auto),
+            size: Size::splat(Dimension::Auto),
+            min_size: Size::splat(Dimension::Auto),
+            max_size: Size::splat(Dimension::Auto),
+            aspect_ratio: None,
+            margin: Edges::all(LengthPercentageAuto::ZERO),
+            padding: Edges::all(LengthPercentage::ZERO),
+            border: Edges::all(LengthPercentage::ZERO),
+            align_items: None,
+            align_self: None,
+            justify_items: None,
+            justify_self: None,
+            align_content: None,
+            justify_content: None,
+            gap: Size::splat(LengthPercentage::ZERO),
+            text_align: TextAlign::Auto,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Dimension::Auto,
+            grid_row: Line::AUTO,
+            grid_column: Line::AUTO,
+            grid: None,
+        }
+    }
+}
+
+impl Style {
+    /// Creates a default Flexbox row [`Style`].
+    #[inline]
+    pub fn row() -> Style {
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            ..Style::default()
+        }
+    }
+
+    /// Creates a default Flexbox column [`Style`].
+    #[inline]
+    pub fn column() -> Style {
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            ..Style::default()
+        }
+    }
+
+    /// Creates a default CSS Block [`Style`].
+    #[inline]
+    pub fn block() -> Style {
+        Style {
+            display: Display::Block,
+            ..Style::default()
+        }
+    }
+
+    /// Creates a default CSS Grid [`Style`].
+    #[inline]
+    pub fn grid() -> Style {
+        Style {
+            display: Display::Grid,
+            grid: Some(Box::new(GridTemplate::default())),
+            ..Style::default()
+        }
+    }
+
+    /// Sets fixed pixel `width` and `height`.
+    #[inline]
+    pub fn size_px(mut self, width: f32, height: f32) -> Style {
+        self.size = Size::new(Dimension::Px(width), Dimension::Px(height));
+        self
+    }
+
+    /// Sets `size.width`.
+    #[inline]
+    pub fn width(mut self, width: Dimension) -> Style {
+        self.size.width = width;
+        self
+    }
+
+    /// Sets `size.height`.
+    #[inline]
+    pub fn height(mut self, height: Dimension) -> Style {
+        self.size.height = height;
+        self
+    }
+
+    /// Sets uniform pixel padding on all four sides.
+    #[inline]
+    pub fn padding_px(mut self, px: f32) -> Style {
+        self.padding = Edges::all(LengthPercentage::Px(px));
+        self
+    }
+
+    /// Sets uniform pixel margin on all four sides.
+    #[inline]
+    pub fn margin_px(mut self, px: f32) -> Style {
+        self.margin = Edges::all(LengthPercentageAuto::Px(px));
+        self
+    }
+
+    /// Sets uniform pixel gap along both axes.
+    #[inline]
+    pub fn gap_px(mut self, px: f32) -> Style {
+        self.gap = Size::splat(LengthPercentage::Px(px));
+        self
+    }
+
+    /// Sets `flex_grow`.
+    #[inline]
+    pub fn grow(mut self, grow: f32) -> Style {
+        self.flex_grow = grow;
+        self
+    }
+
+    /// Sets `flex_shrink`.
+    #[inline]
+    pub fn shrink(mut self, shrink: f32) -> Style {
+        self.flex_shrink = shrink;
+        self
+    }
+
+    /// Sets `justify_content`.
+    #[inline]
+    pub fn justify(mut self, justify: JustifyContent) -> Style {
+        self.justify_content = Some(justify);
+        self
+    }
+
+    /// Sets `align_items`.
+    #[inline]
+    pub fn align(mut self, align: AlignItems) -> Style {
+        self.align_items = Some(align);
+        self
+    }
+
+    /// Ensures the internal [`GridTemplate`] exists and returns a mutable reference to it.
+    #[inline]
+    pub fn grid_template_mut(&mut self) -> &mut GridTemplate {
+        if self.grid.is_none() {
+            self.grid = Some(Box::new(GridTemplate::default()));
+        }
+        self.grid.as_mut().unwrap()
+    }
+
+    /// Sets `grid-template-columns` and switches `display` to [`Display::Grid`].
+    pub fn grid_columns(mut self, cols: Vec<GridTrack>) -> Style {
+        self.display = Display::Grid;
+        self.grid_template_mut().template_columns = cols;
+        self
+    }
+
+    /// Sets `grid-template-rows` and switches `display` to [`Display::Grid`].
+    pub fn grid_rows(mut self, rows: Vec<GridTrack>) -> Style {
+        self.display = Display::Grid;
+        self.grid_template_mut().template_rows = rows;
+        self
+    }
+
+    /// Sets `grid-auto-flow`.
+    pub fn grid_auto_flow(mut self, flow: GridAutoFlow) -> Style {
+        self.grid_template_mut().auto_flow = flow;
+        self
+    }
+
+    /// Sets `grid-auto-rows`.
+    pub fn grid_auto_rows(mut self, rows: Vec<TrackSizing>) -> Style {
+        self.grid_template_mut().auto_rows = rows;
+        self
+    }
+
+    /// Sets `grid-auto-columns`.
+    pub fn grid_auto_columns(mut self, cols: Vec<TrackSizing>) -> Style {
+        self.grid_template_mut().auto_columns = cols;
+        self
+    }
+
+    /// Returns `grid-auto-flow` (defaulting to [`GridAutoFlow::Row`] when `grid` is `None`).
+    #[inline]
+    pub(crate) fn effective_grid_auto_flow(&self) -> GridAutoFlow {
+        self.grid
+            .as_ref()
+            .map_or(GridAutoFlow::Row, |g| g.auto_flow)
+    }
+
+    /// Resolves `size` dimensions against `parent_size`, adjusting for `BoxSizing::ContentBox`.
+    pub(crate) fn resolved_size_border_box(
+        &self,
+        parent_size: Size<Option<f32>>,
+        padding_border_sum: Size<f32>,
+    ) -> Size<Option<f32>> {
+        let extra = match self.box_sizing {
+            BoxSizing::BorderBox => Size::ZERO,
+            BoxSizing::ContentBox => padding_border_sum,
+        };
+        Size {
+            width: self
+                .size
+                .width
+                .maybe_resolve(parent_size.width)
+                .map(|v| (v + extra.width).max(padding_border_sum.width)),
+            height: self
+                .size
+                .height
+                .maybe_resolve(parent_size.height)
+                .map(|v| (v + extra.height).max(padding_border_sum.height)),
+        }
+    }
+
+    /// Resolves `min_size` dimensions against `parent_size`, adjusting for `BoxSizing::ContentBox`.
+    pub(crate) fn resolved_min_size_border_box(
+        &self,
+        parent_size: Size<Option<f32>>,
+        padding_border_sum: Size<f32>,
+    ) -> Size<Option<f32>> {
+        let extra = match self.box_sizing {
+            BoxSizing::BorderBox => Size::ZERO,
+            BoxSizing::ContentBox => padding_border_sum,
+        };
+        Size {
+            width: self
+                .min_size
+                .width
+                .maybe_resolve(parent_size.width)
+                .map(|v| v + extra.width),
+            height: self
+                .min_size
+                .height
+                .maybe_resolve(parent_size.height)
+                .map(|v| v + extra.height),
+        }
+    }
+
+    /// Resolves `max_size` dimensions against `parent_size`, adjusting for `BoxSizing::ContentBox`.
+    pub(crate) fn resolved_max_size_border_box(
+        &self,
+        parent_size: Size<Option<f32>>,
+        padding_border_sum: Size<f32>,
+    ) -> Size<Option<f32>> {
+        let extra = match self.box_sizing {
+            BoxSizing::BorderBox => Size::ZERO,
+            BoxSizing::ContentBox => padding_border_sum,
+        };
+        Size {
+            width: self
+                .max_size
+                .width
+                .maybe_resolve(parent_size.width)
+                .map(|v| v + extra.width),
+            height: self
+                .max_size
+                .height
+                .maybe_resolve(parent_size.height)
+                .map(|v| v + extra.height),
+        }
+    }
+
+    /// Computes reserved scrollbar gutter `(vertical_scrollbar_w, horizontal_scrollbar_h)`.
+    #[inline]
+    pub(crate) fn scrollbar_gutter(&self) -> Size<f32> {
+        let sw = self.scrollbar_width.max(0.0);
+        Size {
+            width: if self.overflow.y == Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            },
+            height: if self.overflow.x == Overflow::Scroll {
+                sw
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shorthand Unit & Track Constructors
+// ---------------------------------------------------------------------------
+
+/// Creates a [`Dimension::Px`].
+#[inline]
+pub const fn px(val: f32) -> Dimension {
+    Dimension::Px(val)
+}
+
+/// Creates a [`Dimension::Percent`] (`0.5` = `50%`).
+#[inline]
+pub const fn pct(val: f32) -> Dimension {
+    Dimension::Percent(val)
+}
+
+/// Creates a [`Dimension::Auto`].
+#[inline]
+pub const fn auto() -> Dimension {
+    Dimension::Auto
+}
+
+/// Creates a [`LengthPercentage::Px`].
+#[inline]
+pub const fn lp_px(val: f32) -> LengthPercentage {
+    LengthPercentage::Px(val)
+}
+
+/// Creates a [`LengthPercentage::Percent`] (`0.5` = `50%`).
+#[inline]
+pub const fn lp_pct(val: f32) -> LengthPercentage {
+    LengthPercentage::Percent(val)
+}
+
+/// Creates a [`LengthPercentageAuto::Px`].
+#[inline]
+pub const fn lpa_px(val: f32) -> LengthPercentageAuto {
+    LengthPercentageAuto::Px(val)
+}
+
+/// Creates a [`LengthPercentageAuto::Percent`] (`0.5` = `50%`).
+#[inline]
+pub const fn lpa_pct(val: f32) -> LengthPercentageAuto {
+    LengthPercentageAuto::Percent(val)
+}
+
+/// Creates a [`LengthPercentageAuto::Auto`].
+#[inline]
+pub const fn lpa_auto() -> LengthPercentageAuto {
+    LengthPercentageAuto::Auto
+}
+
+/// Creates a single flexible [`GridTrack`] (`fr` unit).
+#[inline]
+pub const fn fr(val: f32) -> GridTrack {
+    GridTrack::Single(TrackSizing::fr(val))
+}
+
+/// Creates a single fixed-pixel [`GridTrack`].
+#[inline]
+pub const fn track_px(val: f32) -> GridTrack {
+    GridTrack::Single(TrackSizing::px(val))
+}
+
+/// Creates a single percentage [`GridTrack`].
+#[inline]
+pub const fn track_pct(val: f32) -> GridTrack {
+    GridTrack::Single(TrackSizing::percent(val))
+}
+
+/// Creates a single `auto` [`GridTrack`].
+#[inline]
+pub const fn track_auto() -> GridTrack {
+    GridTrack::Single(TrackSizing::auto())
+}
+
+/// Creates a single `minmax(min, max)` [`GridTrack`].
+#[inline]
+pub const fn minmax(min: MinTrackSizing, max: MaxTrackSizing) -> GridTrack {
+    GridTrack::Single(TrackSizing::minmax(min, max))
+}
+
+/// Creates a repeating [`GridTrack`] (`repeat(count, tracks)`).
+#[inline]
+pub fn repeat(repetition: TrackRepeat, tracks: Vec<TrackSizing>) -> GridTrack {
+    GridTrack::Repeat(repetition, tracks)
+}

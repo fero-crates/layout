@@ -1,0 +1,89 @@
+use std::bench::{Bencher, black_box};
+
+use layout::prelude::*;
+
+#[bench]
+fn bench_imgui_frame_rebuild_1000_nodes(b: &mut Bencher) {
+    let mut tree: LayoutTree = LayoutTree::with_capacity(1100);
+    let viewport = Size::new(
+        AvailableSpace::Definite(1280.0),
+        AvailableSpace::Definite(720.0),
+    );
+
+    b.iter(|| {
+        tree.clear();
+        let root = tree.scope(Style::column().size_px(1280.0, 720.0).gap_px(4.0), |t| {
+            for _ in 0..100 {
+                t.scope(Style::row().height(px(28.0)).gap_px(4.0), |t| {
+                    t.leaf(Style::default().width(px(120.0)));
+                    for _ in 0..8 {
+                        t.leaf(Style::default().grow(1.0));
+                    }
+                });
+            }
+        });
+        tree.compute_layout(root, viewport).unwrap();
+        black_box(tree.layout(root).unwrap().size);
+    });
+}
+
+#[bench]
+fn bench_retained_incremental_update_1000_nodes(b: &mut Bencher) {
+    let mut tree: LayoutTree = LayoutTree::with_capacity(1100);
+    let viewport = Size::new(
+        AvailableSpace::Definite(1280.0),
+        AvailableSpace::Definite(720.0),
+    );
+    let mut target = None;
+    let root = tree.scope(Style::column().size_px(1280.0, 720.0).gap_px(4.0), |t| {
+        for r in 0..100 {
+            t.scope(Style::row().height(px(28.0)).gap_px(4.0), |t| {
+                for c in 0..9 {
+                    let id = t.leaf(Style::default().grow(1.0));
+                    if r == 50 && c == 4 {
+                        target = Some(id);
+                    }
+                }
+            });
+        }
+    });
+    tree.compute_layout(root, viewport).unwrap();
+    let target = target.unwrap();
+    let mut toggle = false;
+
+    b.iter(|| {
+        toggle = !toggle;
+        let w = if toggle { 140.0 } else { 180.0 };
+        tree.set_style(target, Style::default().width(px(w)))
+            .unwrap();
+        tree.compute_layout(root, viewport).unwrap();
+        black_box(tree.layout(target).unwrap().rect());
+    });
+}
+
+#[bench]
+fn bench_css_grid_20x20_dashboard(b: &mut Bencher) {
+    let mut tree: LayoutTree = LayoutTree::with_capacity(420);
+    let viewport = Size::new(
+        AvailableSpace::Definite(1200.0),
+        AvailableSpace::Definite(800.0),
+    );
+
+    b.iter(|| {
+        tree.clear();
+        let root = tree.scope(
+            Style::grid()
+                .size_px(1200.0, 800.0)
+                .gap_px(4.0)
+                .grid_columns(vec![repeat(TrackRepeat::Count(20), vec![TrackSizing::fr(1.0)])])
+                .grid_rows(vec![repeat(TrackRepeat::Count(20), vec![TrackSizing::fr(1.0)])]),
+            |t| {
+                for _ in 0..400 {
+                    t.leaf(Style::default());
+                }
+            },
+        );
+        tree.compute_layout(root, viewport).unwrap();
+        black_box(tree.layout(root).unwrap().size);
+    });
+}

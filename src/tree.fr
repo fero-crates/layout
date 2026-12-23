@@ -1,0 +1,814 @@
+//! High-level arena-backed [`LayoutTree`] supporting both zero-allocation immediate-mode per-frame
+//! construction (`clear`, `begin`/`end`, `scope`, `leaf`) and incremental retained-mode tree
+//! mutations (`new_leaf`, `set_style`, `add_child`, `remove`, `mark_dirty`).
+
+use std::fmt;
+
+use crate::{
+    compute,
+    geometry::Size,
+    output::{Layout, LayoutCache},
+    style::{AvailableSpace, Style},
+    view::LayoutView,
+};
+
+/// Generational handle identifying a node in a [`LayoutTree`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    index: u32,
+    generation: u32,
+}
+
+impl NodeId {
+    /// Returns the raw zero-based arena slot index.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.index as usize
+    }
+
+    /// Returns the slot generation counter.
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NodeId({}:{})", self.index, self.generation)
+    }
+}
+
+/// Error returned by fallible [`LayoutTree`] operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The given [`NodeId`] does not refer to a live node in this tree (stale or invalid).
+    InvalidNode(NodeId),
+    /// A child index exceeded the parent's current child count.
+    ChildIndexOutOfBounds {
+        /// Parent node handle.
+        parent: NodeId,
+        /// Requested child index.
+        index: usize,
+        /// Current number of children on `parent`.
+        child_count: usize,
+    },
+    /// Attempted to pop from an empty immediate-mode builder stack via [`LayoutTree::end`].
+    EmptyBuilderStack,
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            LayoutError::InvalidNode(id) => write!(f, "invalid or removed layout node {id}"),
+            LayoutError::ChildIndexOutOfBounds {
+                parent,
+                index,
+                child_count,
+            } => {
+                write!(
+                f,
+                "child index {index} out of bounds for parent {parent} (child count: {child_count})"
+            )
+            }
+            LayoutError::EmptyBuilderStack => {
+                write!(f, "called LayoutTree::end() with an empty builder stack")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+struct NodeSlot<T> {
+    generation: u32,
+    occupied: bool,
+    style: Style,
+    data: Option<T>,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    unrounded_layout: Layout,
+    final_layout: Layout,
+    cache: LayoutCache,
+}
+
+impl<T> NodeSlot<T> {
+    fn new(generation: u32, style: Style, data: Option<T>) -> NodeSlot<T> {
+        NodeSlot {
+            generation,
+            occupied: true,
+            style,
+            data,
+            parent: None,
+            children: Vec::new(),
+            unrounded_layout: Layout::new(),
+            final_layout: Layout::new(),
+            cache: LayoutCache::new(),
+        }
+    }
+}
+
+/// High-level layout tree supporting both **retained-mode** incremental updates and
+/// **immediate-mode** zero-allocation per-frame rebuilding.
+///
+/// The optional type parameter `T` stores arbitrary per-node user data (such as text strings,
+/// widget IDs, or measure contexts) accessible during [`LayoutTree::compute_layout_with_measure`].
+pub struct LayoutTree<T = ()> {
+    slots: Vec<NodeSlot<T>>,
+    active_slots: usize,
+    live_count: usize,
+    free_list: Vec<u32>,
+    builder_stack: Vec<NodeId>,
+    use_rounding: bool,
+}
+
+impl<T> Default for LayoutTree<T> {
+    fn default() -> LayoutTree<T> {
+        LayoutTree::new()
+    }
+}
+
+impl<T> LayoutTree<T> {
+    /// Creates an empty [`LayoutTree`] with pixel rounding enabled.
+    pub fn new() -> LayoutTree<T> {
+        LayoutTree {
+            slots: Vec::new(),
+            active_slots: 0,
+            live_count: 0,
+            free_list: Vec::new(),
+            builder_stack: Vec::new(),
+            use_rounding: true,
+        }
+    }
+
+    /// Creates an empty [`LayoutTree`] pre-allocated for `capacity` nodes.
+    pub fn with_capacity(capacity: usize) -> LayoutTree<T> {
+        LayoutTree {
+            slots: Vec::with_capacity(capacity),
+            active_slots: 0,
+            live_count: 0,
+            free_list: Vec::new(),
+            builder_stack: Vec::with_capacity(32),
+            use_rounding: true,
+        }
+    }
+
+    /// Returns the number of live nodes in the tree.
+    #[inline]
+    pub fn total_node_count(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns `true` if the tree contains no live nodes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    /// Enables integer pixel rounding after layout computation (default).
+    #[inline]
+    pub fn enable_rounding(&mut self) {
+        self.use_rounding = true;
+    }
+
+    /// Disables pixel rounding so [`LayoutTree::layout`] returns exact subpixel `f32` values.
+    #[inline]
+    pub fn disable_rounding(&mut self) {
+        self.use_rounding = false;
+    }
+
+    /// Returns `true` if pixel rounding is enabled.
+    #[inline]
+    pub fn rounding_enabled(&self) -> bool {
+        self.use_rounding
+    }
+
+    /// Clears all live nodes while retaining internal arena and child-vector capacities for
+    /// zero-allocation per-frame rebuilding in immediate-mode UIs.
+    ///
+    /// All previously issued [`NodeId`]s are invalidated via generation bumping.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use layout::prelude::*;
+    ///
+    /// let mut tree: LayoutTree = LayoutTree::with_capacity(64);
+    /// for _ in 0..3 {
+    ///     tree.clear();
+    ///     let root = tree.scope(Style::row().size_px(200.0, 40.0), |t| {
+    ///         t.leaf(Style::default().grow(1.0));
+    ///     });
+    ///     tree.compute_layout(root, Size::splat(AvailableSpace::Definite(200.0)))
+    ///         .unwrap();
+    /// }
+    /// ```
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots[..self.active_slots] {
+            if slot.occupied {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.occupied = false;
+                slot.data = None;
+                slot.parent = None;
+                slot.children.clear();
+                slot.style.grid = None;
+                slot.cache.clear();
+            }
+        }
+        self.active_slots = 0;
+        self.live_count = 0;
+        self.free_list.clear();
+        self.builder_stack.clear();
+    }
+
+    #[inline]
+    fn get_slot(&self, id: NodeId) -> Result<&NodeSlot<T>, LayoutError> {
+        let idx = id.index as usize;
+        if idx < self.active_slots {
+            let slot = &self.slots[idx];
+            if slot.occupied && slot.generation == id.generation {
+                return Ok(slot);
+            }
+        }
+        Err(LayoutError::InvalidNode(id))
+    }
+
+    #[inline]
+    fn get_slot_mut(&mut self, id: NodeId) -> Result<&mut NodeSlot<T>, LayoutError> {
+        let idx = id.index as usize;
+        if idx < self.active_slots {
+            let slot = &mut self.slots[idx];
+            if slot.occupied && slot.generation == id.generation {
+                return Ok(slot);
+            }
+        }
+        Err(LayoutError::InvalidNode(id))
+    }
+
+    fn alloc_node(&mut self, style: Style, data: Option<T>) -> NodeId {
+        self.live_count += 1;
+        if let Some(idx) = self.free_list.pop() {
+            let slot = &mut self.slots[idx as usize];
+            slot.occupied = true;
+            slot.style = style;
+            slot.data = data;
+            slot.parent = None;
+            slot.children.clear();
+            slot.unrounded_layout = Layout::new();
+            slot.final_layout = Layout::new();
+            slot.cache.clear();
+            return NodeId {
+                index: idx,
+                generation: slot.generation,
+            };
+        }
+        if self.active_slots < self.slots.len() {
+            let idx = self.active_slots;
+            self.active_slots += 1;
+            let slot = &mut self.slots[idx];
+            slot.occupied = true;
+            slot.style = style;
+            slot.data = data;
+            slot.parent = None;
+            slot.children.clear();
+            slot.unrounded_layout = Layout::new();
+            slot.final_layout = Layout::new();
+            slot.cache.clear();
+            return NodeId {
+                index: idx as u32,
+                generation: slot.generation,
+            };
+        }
+        let idx = self.slots.len() as u32;
+        self.slots.push(NodeSlot::new(0, style, data));
+        self.active_slots += 1;
+        NodeId {
+            index: idx,
+            generation: 0,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Immediate-Mode Stack Builder API
+    // -----------------------------------------------------------------------
+
+    /// Creates a new container node with `style`, attaches it to the currently open parent on the
+    /// builder stack (if any), and pushes it as the active parent.
+    pub fn begin(&mut self, style: Style) -> NodeId {
+        let id = self.leaf(style);
+        self.builder_stack.push(id);
+        id
+    }
+
+    /// Creates a new container node with `style` and `data`, attaches it to the active builder
+    /// parent (if any), and pushes it as the active parent.
+    pub fn begin_with(&mut self, style: Style, data: T) -> NodeId {
+        let id = self.leaf_with(style, data);
+        self.builder_stack.push(id);
+        id
+    }
+
+    /// Closes the most recently opened builder container and returns its [`NodeId`].
+    pub fn end(&mut self) -> Result<NodeId, LayoutError> {
+        self.builder_stack
+            .pop()
+            .ok_or(LayoutError::EmptyBuilderStack)
+    }
+
+    /// Creates a leaf node with `style` and attaches it to the currently open builder parent (if
+    /// any).
+    pub fn leaf(&mut self, style: Style) -> NodeId {
+        let id = self.alloc_node(style, None);
+        if let Some(&parent) = self.builder_stack.last() {
+            let _ = self.add_child(parent, id);
+        }
+        id
+    }
+
+    /// Creates a leaf node with `style` and `data` and attaches it to the currently open builder
+    /// parent (if any).
+    pub fn leaf_with(&mut self, style: Style, data: T) -> NodeId {
+        let id = self.alloc_node(style, Some(data));
+        if let Some(&parent) = self.builder_stack.last() {
+            let _ = self.add_child(parent, id);
+        }
+        id
+    }
+
+    /// Opens a container node with `style`, executes `f(self)` to build its children, and
+    /// automatically closes the scope, returning the container's [`NodeId`].
+    pub fn scope<F>(&mut self, style: Style, f: F) -> NodeId
+    where
+        F: FnOnce(&mut LayoutTree<T>),
+    {
+        let id = self.begin(style);
+        f(&mut *self);
+        let _ = self.end();
+        id
+    }
+
+    /// Opens a container node with `style` and `data`, executes `f(self)` to build its children,
+    /// and automatically closes the scope.
+    pub fn scope_with<F>(&mut self, style: Style, data: T, f: F) -> NodeId
+    where
+        F: FnOnce(&mut LayoutTree<T>),
+    {
+        let id = self.begin_with(style, data);
+        f(&mut *self);
+        let _ = self.end();
+        id
+    }
+
+    // -----------------------------------------------------------------------
+    // Retained-Mode Tree Mutation API
+    // -----------------------------------------------------------------------
+
+    /// Creates a standalone leaf node with `style`.
+    pub fn new_leaf(&mut self, style: Style) -> NodeId {
+        self.alloc_node(style, None)
+    }
+
+    /// Creates a standalone leaf node with `style` and user `data`.
+    pub fn new_leaf_with(&mut self, style: Style, data: T) -> NodeId {
+        self.alloc_node(style, Some(data))
+    }
+
+    /// Creates a container node with `style` and attaches `children`.
+    pub fn new_with_children(
+        &mut self,
+        style: Style,
+        children: &[NodeId],
+    ) -> Result<NodeId, LayoutError> {
+        for &c in children {
+            let _ = self.get_slot(c)?;
+        }
+        let id = self.alloc_node(style, None);
+        for &c in children {
+            self.detach_from_parent(c);
+            self.slots[c.index as usize].parent = Some(id);
+            self.slots[id.index as usize].children.push(c);
+        }
+        Ok(id)
+    }
+
+    /// Creates a container node with `style`, `data`, and `children`.
+    pub fn new_with_children_and_data(
+        &mut self,
+        style: Style,
+        children: &[NodeId],
+        data: T,
+    ) -> Result<NodeId, LayoutError> {
+        for &c in children {
+            let _ = self.get_slot(c)?;
+        }
+        let id = self.alloc_node(style, Some(data));
+        for &c in children {
+            self.detach_from_parent(c);
+            self.slots[c.index as usize].parent = Some(id);
+            self.slots[id.index as usize].children.push(c);
+        }
+        Ok(id)
+    }
+
+    /// Returns the [`Style`] of `node`.
+    pub fn style(&self, node: NodeId) -> Result<&Style, LayoutError> {
+        Ok(&self.get_slot(node)?.style)
+    }
+
+    /// Updates the [`Style`] of `node` and marks it and its ancestors dirty.
+    pub fn set_style(&mut self, node: NodeId, style: Style) -> Result<(), LayoutError> {
+        let slot = self.get_slot_mut(node)?;
+        if slot.style != style {
+            slot.style = style;
+            self.mark_dirty(node)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a reference to user data stored on `node`, if any.
+    pub fn node_data(&self, node: NodeId) -> Result<Option<&T>, LayoutError> {
+        Ok(self.get_slot(node)?.data.as_ref())
+    }
+
+    /// Returns a mutable reference to user data stored on `node`, if any.
+    pub fn node_data_mut(&mut self, node: NodeId) -> Result<Option<&mut T>, LayoutError> {
+        Ok(self.get_slot_mut(node)?.data.as_mut())
+    }
+
+    /// Replaces user data stored on `node` and marks it dirty.
+    pub fn set_node_data(&mut self, node: NodeId, data: Option<T>) -> Result<(), LayoutError> {
+        let slot = self.get_slot_mut(node)?;
+        slot.data = data;
+        self.mark_dirty(node)
+    }
+
+    /// Returns the parent of `node`, or `None` if it is a root node.
+    pub fn parent(&self, node: NodeId) -> Result<Option<NodeId>, LayoutError> {
+        Ok(self.get_slot(node)?.parent)
+    }
+
+    /// Returns the direct children slice of `node`.
+    pub fn children(&self, node: NodeId) -> Result<&[NodeId], LayoutError> {
+        Ok(&self.get_slot(node)?.children)
+    }
+
+    /// Returns the number of direct children of `node`.
+    pub fn child_count(&self, node: NodeId) -> Result<usize, LayoutError> {
+        Ok(self.get_slot(node)?.children.len())
+    }
+
+    fn detach_from_parent(&mut self, child: NodeId) {
+        let old_parent = self.slots[child.index as usize].parent.take();
+        if let Some(p) = old_parent {
+            if self.get_slot(p).is_ok() {
+                let kids = &mut self.slots[p.index as usize].children;
+                if let Some(pos) = kids.iter().position(|&x| x == child) {
+                    kids.remove(pos);
+                }
+                let _ = self.mark_dirty(p);
+            }
+        }
+    }
+
+    /// Appends `child` to `parent` (detaching it from any previous parent) and marks `parent`
+    /// dirty.
+    pub fn add_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), LayoutError> {
+        let _ = self.get_slot(parent)?;
+        let _ = self.get_slot(child)?;
+        self.detach_from_parent(child);
+        self.slots[child.index as usize].parent = Some(parent);
+        self.slots[parent.index as usize].children.push(child);
+        self.mark_dirty(parent)
+    }
+
+    /// Inserts `child` into `parent` at `index`.
+    pub fn insert_child_at(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        child: NodeId,
+    ) -> Result<(), LayoutError> {
+        let child_count = self.get_slot(parent)?.children.len();
+        if index > child_count {
+            return Err(LayoutError::ChildIndexOutOfBounds {
+                parent,
+                index,
+                child_count,
+            });
+        }
+        let _ = self.get_slot(child)?;
+        self.detach_from_parent(child);
+        self.slots[child.index as usize].parent = Some(parent);
+        self.slots[parent.index as usize]
+            .children
+            .insert(index, child);
+        self.mark_dirty(parent)
+    }
+
+    /// Replaces the child at `index` with `child`, returning the previous child.
+    pub fn replace_child_at(
+        &mut self,
+        parent: NodeId,
+        index: usize,
+        child: NodeId,
+    ) -> Result<NodeId, LayoutError> {
+        let child_count = self.get_slot(parent)?.children.len();
+        if index >= child_count {
+            return Err(LayoutError::ChildIndexOutOfBounds {
+                parent,
+                index,
+                child_count,
+            });
+        }
+        let _ = self.get_slot(child)?;
+        self.detach_from_parent(child);
+        let old = self.slots[parent.index as usize].children[index];
+        if self.get_slot(old).is_ok() {
+            self.slots[old.index as usize].parent = None;
+        }
+        self.slots[child.index as usize].parent = Some(parent);
+        self.slots[parent.index as usize].children[index] = child;
+        self.mark_dirty(parent)?;
+        Ok(old)
+    }
+
+    /// Replaces all children of `parent` with `children`.
+    pub fn set_children(&mut self, parent: NodeId, children: &[NodeId]) -> Result<(), LayoutError> {
+        let _ = self.get_slot(parent)?;
+        for &c in children {
+            let _ = self.get_slot(c)?;
+        }
+        let old_children = std::mem::take(&mut self.slots[parent.index as usize].children);
+        for old in old_children {
+            if self.get_slot(old).is_ok() {
+                self.slots[old.index as usize].parent = None;
+            }
+        }
+        for &c in children {
+            self.detach_from_parent(c);
+            self.slots[c.index as usize].parent = Some(parent);
+            self.slots[parent.index as usize].children.push(c);
+        }
+        self.mark_dirty(parent)
+    }
+
+    /// Removes `child` from `parent`, returning `child` if present.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<NodeId, LayoutError> {
+        let pos = self
+            .get_slot(parent)?
+            .children
+            .iter()
+            .position(|&x| x == child)
+            .ok_or(LayoutError::InvalidNode(child))?;
+        self.remove_child_at(parent, pos)
+    }
+
+    /// Removes and returns the child at `index` from `parent`.
+    pub fn remove_child_at(&mut self, parent: NodeId, index: usize) -> Result<NodeId, LayoutError> {
+        let child_count = self.get_slot(parent)?.children.len();
+        if index >= child_count {
+            return Err(LayoutError::ChildIndexOutOfBounds {
+                parent,
+                index,
+                child_count,
+            });
+        }
+        let removed = self.slots[parent.index as usize].children.remove(index);
+        if self.get_slot(removed).is_ok() {
+            self.slots[removed.index as usize].parent = None;
+        }
+        self.mark_dirty(parent)?;
+        Ok(removed)
+    }
+
+    /// Removes `node` from the tree (detaching it from its parent and detaching its children).
+    pub fn remove(&mut self, node: NodeId) -> Result<Option<T>, LayoutError> {
+        let _ = self.get_slot(node)?;
+        self.detach_from_parent(node);
+        let children = std::mem::take(&mut self.slots[node.index as usize].children);
+        for c in children {
+            if self.get_slot(c).is_ok() {
+                self.slots[c.index as usize].parent = None;
+            }
+        }
+        let slot = &mut self.slots[node.index as usize];
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.occupied = false;
+        slot.parent = None;
+        slot.style.grid = None;
+        slot.cache.clear();
+        let data = slot.data.take();
+        self.free_list.push(node.index);
+        self.live_count -= 1;
+        Ok(data)
+    }
+
+    /// Invalidates cached layout for `node` and walks up its ancestor chain so the next
+    /// `compute_layout` recomputes affected subtrees.
+    pub fn mark_dirty(&mut self, node: NodeId) -> Result<(), LayoutError> {
+        let _ = self.get_slot(node)?;
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            let slot = &mut self.slots[id.index as usize];
+            if !slot.occupied || slot.generation != id.generation {
+                break;
+            }
+            let was_cached = slot.cache.clear();
+            cur = slot.parent;
+            if !was_cached && id != node {
+                // Ancestor was already dirty; all higher ancestors are also dirty.
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `node` currently has no cached layout result.
+    pub fn dirty(&self, node: NodeId) -> Result<bool, LayoutError> {
+        Ok(self.get_slot(node)?.cache.is_empty())
+    }
+
+    // -----------------------------------------------------------------------
+    // Computed Layout Access & Execution
+    // -----------------------------------------------------------------------
+
+    /// Returns the final computed [`Layout`] for `node` (pixel-rounded when rounding is enabled).
+    pub fn layout(&self, node: NodeId) -> Result<&Layout, LayoutError> {
+        Ok(&self.get_slot(node)?.final_layout)
+    }
+
+    /// Returns the raw unrounded [`Layout`] for `node`.
+    pub fn unrounded_layout(&self, node: NodeId) -> Result<&Layout, LayoutError> {
+        Ok(&self.get_slot(node)?.unrounded_layout)
+    }
+
+    /// Computes layout for `root` and its descendants within `available_space`.
+    pub fn compute_layout(
+        &mut self,
+        root: NodeId,
+        available_space: Size<AvailableSpace>,
+    ) -> Result<(), LayoutError> {
+        self.compute_layout_with_measure(root, available_space, |_, _, _, _, _| Size::ZERO)
+    }
+
+    /// Computes layout for `root` and its descendants within `available_space`, invoking
+    /// `measure_fn` for leaf nodes (e.g. wrapped text measured via `font::TextLayout`).
+    ///
+    /// # Examples
+    /// ```fero
+    /// use layout::prelude::*;
+    ///
+    /// let mut tree: LayoutTree<f32> = LayoutTree::new();
+    /// let leaf = tree.new_leaf_with(Style::default(), 120.0);
+    /// tree.compute_layout_with_measure(
+    ///     leaf,
+    ///     Size::splat(AvailableSpace::MaxContent),
+    ///     |known, _, _, width, _| Size::new(known.width.unwrap_or(*width.unwrap()), 24.0),
+    /// )
+    /// .unwrap();
+    /// assert_eq!(tree.layout(leaf).unwrap().size, Size::new(120.0, 24.0));
+    /// ```
+    pub fn compute_layout_with_measure<F>(
+        &mut self,
+        root: NodeId,
+        available_space: Size<AvailableSpace>,
+        mut measure_fn: F,
+    ) -> Result<(), LayoutError>
+    where
+        F: FnMut(
+                    Size<Option<f32>>,
+                    Size<AvailableSpace>,
+                    NodeId,
+                    Option<&mut T>,
+                    &Style,
+        ) -> Size<f32>,
+    {
+        let _ = self.get_slot(root)?;
+        let use_rounding = self.use_rounding;
+        let mut adapter = TreeMeasureAdapter {
+            tree: self,
+            measure_fn: &mut measure_fn,
+        };
+        compute::compute_root(&mut adapter, root, available_space);
+        if use_rounding {
+            compute::round_layout(&mut adapter, root);
+        }
+        Ok(())
+    }
+}
+
+struct TreeMeasureAdapter<'a, T, F> {
+    tree: &'a mut LayoutTree<T>,
+    measure_fn: &'a mut F,
+}
+
+impl<'a, T, F> LayoutView for TreeMeasureAdapter<'a, T, F>
+where
+    F: FnMut(Size<Option<f32>>, Size<AvailableSpace>, NodeId, Option<&mut T>, &Style) -> Size<f32>,
+{
+    type NodeId = NodeId;
+
+    #[inline]
+    fn child_count(&self, node: NodeId) -> usize {
+        self.tree.slots[node.index as usize].children.len()
+    }
+
+    #[inline]
+    fn child_at(&self, node: NodeId, index: usize) -> NodeId {
+        self.tree.slots[node.index as usize].children[index]
+    }
+
+    #[inline]
+    fn style(&self, node: NodeId) -> &Style {
+        &self.tree.slots[node.index as usize].style
+    }
+
+    #[inline]
+    fn layout(&self, node: NodeId) -> Layout {
+        self.tree.slots[node.index as usize].final_layout
+    }
+
+    #[inline]
+    fn set_layout(&mut self, node: NodeId, layout: Layout) {
+        self.tree.slots[node.index as usize].final_layout = layout;
+    }
+
+    #[inline]
+    fn unrounded_layout(&self, node: NodeId) -> Layout {
+        self.tree.slots[node.index as usize].unrounded_layout
+    }
+
+    #[inline]
+    fn set_unrounded_layout(&mut self, node: NodeId, layout: Layout) {
+        let slot = &mut self.tree.slots[node.index as usize];
+        slot.unrounded_layout = layout;
+        slot.final_layout = layout;
+    }
+
+    #[inline]
+    fn cache_mut(&mut self, node: NodeId) -> Option<&mut LayoutCache> {
+        Some(&mut self.tree.slots[node.index as usize].cache)
+    }
+
+    #[inline]
+    fn measure(
+        &mut self,
+        node: NodeId,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> Size<f32> {
+        let slot = &mut self.tree.slots[node.index as usize];
+        (self.measure_fn)(
+            known_dimensions,
+            available_space,
+            node,
+            slot.data.as_mut(),
+            &slot.style,
+        )
+    }
+}
+
+impl<T> LayoutView for LayoutTree<T> {
+    type NodeId = NodeId;
+
+    #[inline]
+    fn child_count(&self, node: NodeId) -> usize {
+        self.slots[node.index as usize].children.len()
+    }
+
+    #[inline]
+    fn child_at(&self, node: NodeId, index: usize) -> NodeId {
+        self.slots[node.index as usize].children[index]
+    }
+
+    #[inline]
+    fn style(&self, node: NodeId) -> &Style {
+        &self.slots[node.index as usize].style
+    }
+
+    #[inline]
+    fn layout(&self, node: NodeId) -> Layout {
+        self.slots[node.index as usize].final_layout
+    }
+
+    #[inline]
+    fn set_layout(&mut self, node: NodeId, layout: Layout) {
+        self.slots[node.index as usize].final_layout = layout;
+    }
+
+    #[inline]
+    fn unrounded_layout(&self, node: NodeId) -> Layout {
+        self.slots[node.index as usize].unrounded_layout
+    }
+
+    #[inline]
+    fn set_unrounded_layout(&mut self, node: NodeId, layout: Layout) {
+        let slot = &mut self.slots[node.index as usize];
+        slot.unrounded_layout = layout;
+        slot.final_layout = layout;
+    }
+
+    #[inline]
+    fn cache_mut(&mut self, node: NodeId) -> Option<&mut LayoutCache> {
+        Some(&mut self.slots[node.index as usize].cache)
+    }
+}

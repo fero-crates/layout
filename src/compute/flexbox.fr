@@ -1,0 +1,1158 @@
+//! W3C CSS Flexbox Level 1 layout algorithm (`Display::Flex`).
+
+use crate::{
+    compute::{
+        AbsoluteContext, align_item_offset, compute_alignment_offset, compute_cached_layout,
+        compute_content_size_contribution, compute_hidden_layout, layout_absolute_child,
+    },
+    geometry::{Edges, Point, Size, f32_clamp_opt, maybe_max},
+    output::{Layout, LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode},
+    style::{
+        AlignContent, AlignItems, AvailableSpace, BoxSizing, Display, FlexWrap, JustifyContent,
+        Overflow, Position,
+    },
+    view::LayoutView,
+};
+
+struct FlexItem<Id> {
+    node: Id,
+    order: u32,
+    size: Size<Option<f32>>,
+    min_size: Size<Option<f32>>,
+    max_size: Size<Option<f32>>,
+    aspect_ratio: Option<f32>,
+    padding: Edges<f32>,
+    border: Edges<f32>,
+    pb_sum: Size<f32>,
+    margin: Edges<f32>,
+    margin_is_auto: Edges<bool>,
+    inset: Edges<Option<f32>>,
+    align_self: AlignItems,
+    overflow: Point<Overflow>,
+    scrollbar_size: Size<f32>,
+    flex_grow: f32,
+    flex_shrink: f32,
+    flex_basis: f32,
+    inner_flex_basis: f32,
+    hypothetical_inner_size: Size<f32>,
+    hypothetical_outer_size: Size<f32>,
+    target_size: Size<f32>,
+    outer_target_size: Size<f32>,
+    content_size: Size<f32>,
+    baseline: f32,
+    frozen: bool,
+    violation: f32,
+    resolved_min_main: f32,
+    resolved_max_main: Option<f32>,
+    resolved_margin: Edges<f32>,
+    offset_main: f32,
+    offset_cross: f32,
+}
+
+struct FlexLine {
+    start: usize,
+    end: usize,
+    cross_size: f32,
+    offset_cross: f32,
+}
+
+/// Computes W3C CSS Flexbox layout for `node`.
+pub(crate) fn compute_flexbox_layout<V: LayoutView + ?Sized>(
+    view: &mut V,
+    node: V::NodeId,
+    input: LayoutInput,
+) -> LayoutOutput {
+    let style = view.style(node).clone();
+    let dir = style.flex_direction;
+    let is_row = dir.is_row();
+    let is_reverse = dir.is_reverse();
+    let is_wrap = style.flex_wrap != FlexWrap::NoWrap;
+    let is_wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+
+    let parent_w = input.parent_size.width;
+    let padding = style.padding.map(|p| p.resolve_or_zero(parent_w));
+    let border = style.border.map(|b| b.resolve_or_zero(parent_w));
+    let scrollbar = style.scrollbar_gutter();
+    let pb = padding.add(border);
+    let pb_sum = pb.sum_axes().add(scrollbar);
+
+    let (node_outer_size, min_size, max_size) = match input.sizing_mode {
+        SizingMode::ContentSize => (input.known_dimensions, Size::NONE, Size::NONE),
+        SizingMode::InherentSize => {
+            let s = style.resolved_size_border_box(input.parent_size, pb_sum);
+            let mn = style.resolved_min_size_border_box(input.parent_size, pb_sum);
+            let mx = style.resolved_max_size_border_box(input.parent_size, pb_sum);
+            let merged = Size::new(
+                input.known_dimensions.width.or(s.width),
+                input.known_dimensions.height.or(s.height),
+            )
+            .apply_aspect_ratio(style.aspect_ratio)
+            .maybe_clamp(mn, mx);
+            (merged, mn, mx)
+        }
+    };
+
+    // Fast path for ComputeSize when both dimensions are already determined
+    if input.run_mode == RunMode::ComputeSize {
+        if let (Some(w), Some(h)) = (node_outer_size.width, node_outer_size.height) {
+            return LayoutOutput::from_outer_size(Size::new(
+                w.max(pb_sum.width),
+                h.max(pb_sum.height),
+            ));
+        }
+    }
+
+    let node_inner_size = Size::new(
+        node_outer_size.width.map(|w| (w - pb_sum.width).max(0.0)),
+        node_outer_size.height.map(|h| (h - pb_sum.height).max(0.0)),
+    );
+
+    let gap = Size::new(
+        style.gap.width.resolve_or_zero(node_inner_size.width),
+        style.gap.height.resolve_or_zero(node_inner_size.height),
+    );
+    let main_gap = gap.main(is_row);
+    let cross_gap = gap.cross(is_row);
+
+    let available_space = Size::new(
+        match node_inner_size.width {
+            Some(w) => AvailableSpace::Definite(w),
+            None => input
+                .available_space
+                .width
+                .sub_or_preserve(pb_sum.width)
+                .map_definite(|v| {
+                    let min_in = min_size.width.map(|m| (m - pb_sum.width).max(0.0));
+                    let max_in = max_size.width.map(|m| (m - pb_sum.width).max(0.0));
+                    f32_clamp_opt(v, min_in, max_in)
+                }),
+        },
+        match node_inner_size.height {
+            Some(h) => AvailableSpace::Definite(h),
+            None => input
+                .available_space
+                .height
+                .sub_or_preserve(pb_sum.height)
+                .map_definite(|v| {
+                    let min_in = min_size.height.map(|m| (m - pb_sum.height).max(0.0));
+                    let max_in = max_size.height.map(|m| (m - pb_sum.height).max(0.0));
+                    f32_clamp_opt(v, min_in, max_in)
+                }),
+        },
+    );
+
+    let avail_main = available_space.main(is_row);
+    let avail_cross = available_space.cross(is_row);
+
+    // -----------------------------------------------------------------------
+    // 1. Collect in-flow flex items and absolute children
+    // -----------------------------------------------------------------------
+    let child_count = view.child_count(node);
+    let mut items: Vec<FlexItem<V::NodeId>> = Vec::with_capacity(child_count);
+    let mut abs_children: Vec<(V::NodeId, u32)> = Vec::new();
+    let default_align_items = style.align_items.unwrap_or(AlignItems::Stretch);
+
+    for idx in 0..child_count {
+        let child = view.child_at(node, idx);
+        let (c_display, c_position) = {
+            let cs = view.style(child);
+            (cs.display, cs.position)
+        };
+        if c_display == Display::None {
+            if input.run_mode == RunMode::PerformLayout {
+                compute_hidden_layout(view, child);
+            }
+            continue;
+        }
+        if c_position == Position::Absolute {
+            abs_children.push((child, idx as u32));
+            continue;
+        }
+
+        let (
+            c_pad,
+            c_border,
+            c_sb,
+            c_pb,
+            c_margin_is_auto,
+            c_margin,
+            c_inset,
+            c_size,
+            c_min,
+            c_max,
+            c_aspect_ratio,
+            align_self,
+            c_overflow,
+            c_flex_grow,
+            c_flex_shrink,
+            definite_basis,
+        ) = {
+            let cstyle = view.style(child);
+            let c_pad = cstyle
+                .padding
+                .map(|p| p.resolve_or_zero(node_inner_size.width));
+            let c_border = cstyle
+                .border
+                .map(|b| b.resolve_or_zero(node_inner_size.width));
+            let c_sb = cstyle.scrollbar_gutter();
+            let c_pb = c_pad.add(c_border).sum_axes().add(c_sb);
+            let c_margin_is_auto = cstyle.margin.map(|m| m.is_auto());
+            let c_margin = cstyle
+                .margin
+                .map(|m| m.resolve_or_zero(node_inner_size.width));
+            let c_inset = Edges::new(
+                cstyle.inset.top.maybe_resolve(node_inner_size.height),
+                cstyle.inset.right.maybe_resolve(node_inner_size.width),
+                cstyle.inset.bottom.maybe_resolve(node_inner_size.height),
+                cstyle.inset.left.maybe_resolve(node_inner_size.width),
+            );
+
+            let c_size = cstyle
+                .resolved_size_border_box(node_inner_size, c_pb)
+                .apply_aspect_ratio(cstyle.aspect_ratio);
+            let c_min = cstyle.resolved_min_size_border_box(node_inner_size, c_pb);
+            let c_max = cstyle.resolved_max_size_border_box(node_inner_size, c_pb);
+
+            let align_self = cstyle.align_self.unwrap_or(default_align_items);
+
+            // Determine flex base size (CSS Flexbox §9.2 step 3)
+            let basis_extra = match cstyle.box_sizing {
+                BoxSizing::BorderBox => 0.0,
+                BoxSizing::ContentBox => c_pb.main(is_row),
+            };
+            let definite_basis = cstyle
+                .flex_basis
+                .maybe_resolve(node_inner_size.main(is_row))
+                .map(|v| (v + basis_extra).max(c_pb.main(is_row)));
+
+            (
+                c_pad,
+                c_border,
+                c_sb,
+                c_pb,
+                c_margin_is_auto,
+                c_margin,
+                c_inset,
+                c_size,
+                c_min,
+                c_max,
+                cstyle.aspect_ratio,
+                align_self,
+                cstyle.overflow,
+                cstyle.flex_grow.max(0.0),
+                cstyle.flex_shrink.max(0.0),
+                definite_basis,
+            )
+        };
+
+        let flex_basis = if let Some(b) = definite_basis {
+            b
+        } else if let Some(main_s) = c_size.main(is_row) {
+            main_s
+        } else {
+            // Measure intrinsic main size
+            let cross_known = c_size.cross(is_row).or_else(|| {
+                if align_self == AlignItems::Stretch
+                    && !c_margin_is_auto.cross_start(is_row)
+                    && !c_margin_is_auto.cross_end(is_row)
+                {
+                    node_inner_size.cross(is_row).map(|ic| {
+                        let raw = (ic - c_margin.cross_start(is_row) - c_margin.cross_end(is_row))
+                            .max(0.0);
+                        f32_clamp_opt(raw, c_min.cross(is_row), c_max.cross(is_row))
+                    })
+                } else {
+                    None
+                }
+            });
+            let known_dims = Size::from_main_cross(is_row, None, cross_known);
+            let child_avail = Size::from_main_cross(
+                is_row,
+                match avail_main {
+                    AvailableSpace::MinContent => AvailableSpace::MinContent,
+                    AvailableSpace::MaxContent | AvailableSpace::Definite(_) => {
+                        if is_wrap {
+                            avail_main.sub_or_preserve(
+                                c_margin.main_start(is_row, is_reverse)
+                                    + c_margin.main_end(is_row, is_reverse),
+                            )
+                        } else {
+                            AvailableSpace::MaxContent
+                        }
+                    }
+                },
+                avail_cross
+                    .sub_or_preserve(c_margin.cross_start(is_row) + c_margin.cross_end(is_row)),
+            );
+            let measured = compute_cached_layout(
+                view,
+                child,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_mode: SizingMode::ContentSize,
+                    axis: if is_row {
+                        RequestedAxis::Horizontal
+                    } else {
+                        RequestedAxis::Vertical
+                    },
+                    known_dimensions: known_dims,
+                    parent_size: node_inner_size,
+                    available_space: child_avail,
+                    vertical_margins_are_collapsible: (false, false),
+                },
+            );
+            measured.size.main(is_row).max(c_pb.main(is_row))
+        };
+
+        let pb_main = c_pb.main(is_row);
+        let hyp_main =
+            f32_clamp_opt(flex_basis, c_min.main(is_row), c_max.main(is_row)).max(pb_main);
+        let main_margin_sum =
+            c_margin.main_start(is_row, is_reverse) + c_margin.main_end(is_row, is_reverse);
+        let cross_margin_sum = c_margin.cross_start(is_row) + c_margin.cross_end(is_row);
+
+        let hyp_inner = Size::from_main_cross(is_row, hyp_main, 0.0);
+        let hyp_outer = Size::from_main_cross(is_row, hyp_main + main_margin_sum, cross_margin_sum);
+
+        items.push(FlexItem {
+            node: child,
+            order: idx as u32,
+            size: c_size,
+            min_size: c_min,
+            max_size: c_max,
+            aspect_ratio: c_aspect_ratio,
+            padding: c_pad,
+            border: c_border,
+            pb_sum: c_pb,
+            margin: c_margin,
+            margin_is_auto: c_margin_is_auto,
+            inset: c_inset,
+            align_self,
+            overflow: c_overflow,
+            scrollbar_size: c_sb,
+            flex_grow: c_flex_grow,
+            flex_shrink: c_flex_shrink,
+            flex_basis,
+            inner_flex_basis: (flex_basis - pb_main).max(0.0),
+            hypothetical_inner_size: hyp_inner,
+            hypothetical_outer_size: hyp_outer,
+            target_size: Size::ZERO,
+            outer_target_size: Size::ZERO,
+            content_size: Size::ZERO,
+            baseline: 0.0,
+            frozen: false,
+            violation: 0.0,
+            resolved_min_main: c_min.main(is_row).unwrap_or(pb_main).max(pb_main),
+            resolved_max_main: c_max.main(is_row),
+            resolved_margin: c_margin,
+            offset_main: 0.0,
+            offset_cross: 0.0,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Collect flex items into flex lines (CSS Flexbox §9.3)
+    // -----------------------------------------------------------------------
+    let mut lines: Vec<FlexLine> = Vec::new();
+    if !items.is_empty() {
+        if !is_wrap {
+            lines.push(FlexLine {
+                start: 0,
+                end: items.len(),
+                cross_size: 0.0,
+                offset_cross: 0.0,
+            });
+        } else {
+            let max_line_main = match avail_main {
+                AvailableSpace::Definite(v) => v,
+                AvailableSpace::MinContent => 0.0,
+                AvailableSpace::MaxContent => f32::INFINITY,
+            };
+            let mut line_start = 0usize;
+            let mut line_main = 0.0f32;
+            for i in 0..items.len() {
+                let item_main = items[i].hypothetical_outer_size.main(is_row);
+                let added_gap = if i > line_start { main_gap } else { 0.0 };
+                if i > line_start && line_main + added_gap + item_main > max_line_main + 1e-4 {
+                    lines.push(FlexLine {
+                        start: line_start,
+                        end: i,
+                        cross_size: 0.0,
+                        offset_cross: 0.0,
+                    });
+                    line_start = i;
+                    line_main = item_main;
+                } else {
+                    line_main += added_gap + item_main;
+                }
+            }
+            lines.push(FlexLine {
+                start: line_start,
+                end: items.len(),
+                cross_size: 0.0,
+                offset_cross: 0.0,
+            });
+        }
+    }
+
+    // Determine container main size for flexible length resolution
+    let max_hyp_line_main = lines.iter().fold(0.0f32, |acc, line| {
+        let count = line.end - line.start;
+        let sum: f32 = items[line.start..line.end]
+            .iter()
+            .map(|it| it.hypothetical_outer_size.main(is_row))
+            .sum();
+        let gaps = if count > 1 {
+            main_gap * ((count - 1) as f32)
+        } else {
+            0.0
+        };
+        acc.max(sum + gaps)
+    });
+
+    let container_inner_main = match node_inner_size.main(is_row) {
+        Some(m) => m,
+        None => {
+            let min_in = min_size
+                .main(is_row)
+                .map(|m| (m - pb_sum.main(is_row)).max(0.0));
+            let max_in = max_size
+                .main(is_row)
+                .map(|m| (m - pb_sum.main(is_row)).max(0.0));
+            match avail_main {
+                AvailableSpace::Definite(av) if max_hyp_line_main > av => {
+                    f32_clamp_opt(av, min_in, max_in).max(0.0)
+                }
+                _ => f32_clamp_opt(max_hyp_line_main, min_in, max_in).max(0.0),
+            }
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // 3. Resolve flexible lengths per line (CSS Flexbox §9.7)
+    // -----------------------------------------------------------------------
+    for line in &lines {
+        let line_items = &mut items[line.start..line.end];
+        let count = line_items.len();
+        let total_gaps = if count > 1 {
+            main_gap * ((count - 1) as f32)
+        } else {
+            0.0
+        };
+
+        let used_hyp: f32 = line_items
+            .iter()
+            .map(|it| it.hypothetical_outer_size.main(is_row))
+            .sum::<f32>()
+            + total_gaps;
+
+        let growing = used_hyp < container_inner_main;
+
+        // Compute automatic minimum sizes lazily if shrinking
+        if !growing {
+            for it in line_items.iter_mut() {
+                if it.min_size.main(is_row).is_none() {
+                    let ov = if is_row { it.overflow.x } else { it.overflow.y };
+                    if ov.is_scroll_container() {
+                        it.resolved_min_main = it.pb_sum.main(is_row);
+                    } else {
+                        let min_out = compute_cached_layout(
+                            view,
+                            it.node,
+                            LayoutInput {
+                                run_mode: RunMode::ComputeSize,
+                                sizing_mode: SizingMode::ContentSize,
+                                axis: if is_row {
+                                    RequestedAxis::Horizontal
+                                } else {
+                                    RequestedAxis::Vertical
+                                },
+                                known_dimensions: Size::NONE,
+                                parent_size: node_inner_size,
+                                available_space: Size::from_main_cross(
+                                    is_row,
+                                    AvailableSpace::MinContent,
+                                    avail_cross,
+                                ),
+                                vertical_margins_are_collapsible: (false, false),
+                            },
+                        );
+                        let content_min = min_out.size.main(is_row);
+                        let specified_min = it.size.main(is_row).unwrap_or(f32::INFINITY);
+                        it.resolved_min_main =
+                            content_min.min(specified_min).max(it.pb_sum.main(is_row));
+                    }
+                }
+            }
+        }
+
+        // Initial freeze pass
+        for it in line_items.iter_mut() {
+            let hyp_main = it.hypothetical_inner_size.main(is_row);
+            let factor = if growing {
+                it.flex_grow
+            } else {
+                it.flex_shrink
+            };
+            let already_bound = if growing {
+                it.flex_basis > hyp_main
+            } else {
+                it.flex_basis < hyp_main
+            };
+            if factor == 0.0 || already_bound {
+                it.frozen = true;
+                it.target_size.set(dir.main_axis(), hyp_main);
+            } else {
+                it.frozen = false;
+                it.target_size.set(dir.main_axis(), it.flex_basis);
+            }
+        }
+
+        // Compute initial free space using frozen items' target sizes and unfrozen items' flex
+        // bases
+        let initial_used: f32 = line_items
+            .iter()
+            .map(|it| {
+                let m = it.margin.main_start(is_row, is_reverse)
+                    + it.margin.main_end(is_row, is_reverse);
+                if it.frozen {
+                    it.target_size.main(is_row) + m
+                } else {
+                    it.flex_basis + m
+                }
+            })
+            .sum::<f32>()
+            + total_gaps;
+        let initial_free_space = container_inner_main - initial_used;
+
+        // Iterative freeze-and-distribute loop (guaranteed to terminate in <= count steps)
+        for _ in 0..=count {
+            let mut unfrozen_count = 0usize;
+            let mut sum_flex_factors = 0.0f32;
+            let mut sum_scaled_shrink = 0.0f32;
+            let mut used_space = total_gaps;
+
+            for it in line_items.iter() {
+                let m = it.margin.main_start(is_row, is_reverse)
+                    + it.margin.main_end(is_row, is_reverse);
+                if it.frozen {
+                    used_space += it.target_size.main(is_row) + m;
+                } else {
+                    unfrozen_count += 1;
+                    used_space += it.flex_basis + m;
+                    sum_flex_factors += if growing {
+                        it.flex_grow
+                    } else {
+                        it.flex_shrink
+                    };
+                    sum_scaled_shrink += it.flex_shrink * it.inner_flex_basis;
+                }
+            }
+
+            if unfrozen_count == 0 {
+                break;
+            }
+
+            let mut remaining_free_space = container_inner_main - used_space;
+            if sum_flex_factors < 1.0 {
+                let scaled = initial_free_space * sum_flex_factors;
+                if scaled.abs() < remaining_free_space.abs() {
+                    remaining_free_space = scaled;
+                }
+            }
+
+            if remaining_free_space.abs() > 1e-5 {
+                if growing && sum_flex_factors > 0.0 {
+                    for it in line_items.iter_mut() {
+                        if !it.frozen {
+                            let share = remaining_free_space * (it.flex_grow / sum_flex_factors);
+                            it.target_size.set(dir.main_axis(), it.flex_basis + share);
+                        }
+                    }
+                } else if !growing && sum_scaled_shrink > 0.0 {
+                    for it in line_items.iter_mut() {
+                        if !it.frozen {
+                            let ratio = (it.flex_shrink * it.inner_flex_basis) / sum_scaled_shrink;
+                            it.target_size.set(
+                                dir.main_axis(),
+                                it.flex_basis + remaining_free_space * ratio,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Clamp and compute min/max violations
+            let mut total_violation = 0.0f32;
+            for it in line_items.iter_mut() {
+                if !it.frozen {
+                    let unclamped = it.target_size.main(is_row);
+                    let clamped =
+                        f32_clamp_opt(unclamped, Some(it.resolved_min_main), it.resolved_max_main)
+                            .max(it.pb_sum.main(is_row));
+                    it.violation = clamped - unclamped;
+                    total_violation += it.violation;
+                    it.target_size.set(dir.main_axis(), clamped);
+                }
+            }
+
+            if total_violation.abs() < 1e-4 {
+                for it in line_items.iter_mut() {
+                    it.frozen = true;
+                }
+                break;
+            } else if total_violation > 0.0 {
+                for it in line_items.iter_mut() {
+                    if !it.frozen && it.violation > 0.0 {
+                        it.frozen = true;
+                    }
+                }
+            } else {
+                for it in line_items.iter_mut() {
+                    if !it.frozen && it.violation < 0.0 {
+                        it.frozen = true;
+                    }
+                }
+            }
+        }
+
+        // Update outer_target_size main component
+        for it in line_items.iter_mut() {
+            let main_m =
+                it.margin.main_start(is_row, is_reverse) + it.margin.main_end(is_row, is_reverse);
+            it.outer_target_size
+                .set(dir.main_axis(), it.target_size.main(is_row) + main_m);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Determine hypothetical cross sizes and flex line cross sizes (§9.4)
+    // -----------------------------------------------------------------------
+    let is_single_line = !is_wrap;
+    let definite_inner_cross = node_inner_size.cross(is_row);
+
+    for line in &mut lines {
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        let mut max_cross = 0.0f32;
+
+        for it in &mut items[line.start..line.end] {
+            let target_main = it.target_size.main(is_row);
+            let cross_margin = it.margin.cross_start(is_row) + it.margin.cross_end(is_row);
+
+            // If single-line definite container cross size & stretched item, we can resolve
+            // stretched cross size right away
+            let can_stretch = it.align_self == AlignItems::Stretch
+                && it.size.cross(is_row).is_none()
+                && !it.margin_is_auto.cross_start(is_row)
+                && !it.margin_is_auto.cross_end(is_row);
+
+            let mut known_cross = it.size.cross(is_row);
+            if known_cross.is_none() {
+                if let Some(ratio) = it.aspect_ratio {
+                    if ratio > 0.0 && ratio.is_finite() {
+                        known_cross = Some(if is_row {
+                            target_main / ratio
+                        } else {
+                            target_main * ratio
+                        });
+                    }
+                }
+            }
+            if known_cross.is_none() && is_single_line && can_stretch {
+                if let Some(ic) = definite_inner_cross {
+                    known_cross = Some(
+                        f32_clamp_opt(
+                            (ic - cross_margin).max(0.0),
+                            it.min_size.cross(is_row),
+                            it.max_size.cross(is_row),
+                        )
+                        .max(it.pb_sum.cross(is_row)),
+                    );
+                }
+            }
+
+            let known_dims = Size::from_main_cross(is_row, Some(target_main), known_cross);
+            let child_avail = Size::from_main_cross(
+                is_row,
+                AvailableSpace::Definite(target_main),
+                avail_cross.sub_or_preserve(cross_margin),
+            );
+
+            // Only perform full layout immediately if we won't need to re-stretch this item later
+            let will_re_stretch = !is_single_line && can_stretch && known_cross.is_none();
+            let pass_mode = if input.run_mode == RunMode::PerformLayout && !will_re_stretch {
+                RunMode::PerformLayout
+            } else {
+                RunMode::ComputeSize
+            };
+
+            let out = compute_cached_layout(
+                view,
+                it.node,
+                LayoutInput {
+                    run_mode: pass_mode,
+                    sizing_mode: SizingMode::InherentSize,
+                    axis: RequestedAxis::Both,
+                    known_dimensions: known_dims,
+                    parent_size: node_inner_size,
+                    available_space: child_avail,
+                    vertical_margins_are_collapsible: (false, false),
+                },
+            );
+
+            let clamped_cross = f32_clamp_opt(
+                out.size.cross(is_row),
+                it.min_size.cross(is_row),
+                it.max_size.cross(is_row),
+            )
+            .max(it.pb_sum.cross(is_row));
+
+            it.target_size.set(dir.cross_axis(), clamped_cross);
+            it.outer_target_size
+                .set(dir.cross_axis(), clamped_cross + cross_margin);
+            it.content_size = out.content_size;
+
+            let baseline_y = out.first_baselines.y.unwrap_or(clamped_cross);
+            it.baseline = baseline_y;
+
+            if is_row && it.align_self == AlignItems::Baseline {
+                let ascent = it.margin.top + baseline_y;
+                let descent = (clamped_cross - baseline_y) + it.margin.bottom;
+                max_ascent = max_ascent.max(ascent);
+                max_descent = max_descent.max(descent);
+            } else {
+                max_cross = max_cross.max(clamped_cross + cross_margin);
+            }
+        }
+
+        line.cross_size = max_cross.max(max_ascent + max_descent);
+    }
+
+    // Single-line definite container cross size overrides line cross size
+    if is_single_line && !lines.is_empty() {
+        if let Some(ic) = definite_inner_cross {
+            lines[0].cross_size = ic;
+        }
+    }
+
+    // Compute final container outer size
+    let total_line_main = lines.iter().fold(0.0f32, |acc, line| {
+        let count = line.end - line.start;
+        let sum: f32 = items[line.start..line.end]
+            .iter()
+            .map(|it| it.outer_target_size.main(is_row))
+            .sum();
+        let gaps = if count > 1 {
+            main_gap * ((count - 1) as f32)
+        } else {
+            0.0
+        };
+        acc.max(sum + gaps)
+    });
+
+    let total_line_cross = if lines.is_empty() {
+        0.0
+    } else {
+        lines.iter().map(|l| l.cross_size).sum::<f32>() + cross_gap * ((lines.len() - 1) as f32)
+    };
+
+    let final_main = match node_outer_size.main(is_row) {
+        Some(m) => m.max(pb_sum.main(is_row)),
+        None => f32_clamp_opt(
+            total_line_main + pb_sum.main(is_row),
+            min_size.main(is_row),
+            max_size.main(is_row),
+        )
+        .max(pb_sum.main(is_row)),
+    };
+    let final_cross = match node_outer_size.cross(is_row) {
+        Some(c) => c.max(pb_sum.cross(is_row)),
+        None => f32_clamp_opt(
+            total_line_cross + pb_sum.cross(is_row),
+            min_size.cross(is_row),
+            max_size.cross(is_row),
+        )
+        .max(pb_sum.cross(is_row)),
+    };
+
+    let container_size = Size::from_main_cross(is_row, final_main, final_cross);
+    let final_inner_main = (final_main - pb_sum.main(is_row)).max(0.0);
+    let final_inner_cross = (final_cross - pb_sum.cross(is_row)).max(0.0);
+
+    if input.run_mode == RunMode::ComputeSize {
+        return LayoutOutput::from_outer_size(container_size);
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Handle align-content: stretch on multi-line containers & re-stretch items
+    // -----------------------------------------------------------------------
+    let align_content = style.align_content.unwrap_or(AlignContent::Stretch);
+    if !is_single_line && !lines.is_empty() && align_content == AlignContent::Stretch {
+        let free_cross = final_inner_cross - total_line_cross;
+        if free_cross > 0.0 {
+            let add_per_line = free_cross / (lines.len() as f32);
+            for line in &mut lines {
+                line.cross_size += add_per_line;
+            }
+        }
+    }
+
+    // Re-stretch items that deferred PerformLayout or stretched to final line cross size
+    let final_parent_inner =
+        Size::from_main_cross(is_row, Some(final_inner_main), Some(final_inner_cross));
+    for line in &lines {
+        for it in &mut items[line.start..line.end] {
+            let can_stretch = it.align_self == AlignItems::Stretch
+                && it.size.cross(is_row).is_none()
+                && !it.margin_is_auto.cross_start(is_row)
+                && !it.margin_is_auto.cross_end(is_row);
+            if can_stretch {
+                let cross_m = it.margin.cross_start(is_row) + it.margin.cross_end(is_row);
+                let stretched = f32_clamp_opt(
+                    (line.cross_size - cross_m).max(0.0),
+                    it.min_size.cross(is_row),
+                    it.max_size.cross(is_row),
+                )
+                .max(it.pb_sum.cross(is_row));
+                let cur_cross = it.target_size.cross(is_row);
+                if (stretched - cur_cross).abs() > 1e-4 || !is_single_line {
+                    it.target_size.set(dir.cross_axis(), stretched);
+                    it.outer_target_size
+                        .set(dir.cross_axis(), stretched + cross_m);
+                    let out = compute_cached_layout(
+                        view,
+                        it.node,
+                        LayoutInput {
+                            run_mode: RunMode::PerformLayout,
+                            sizing_mode: SizingMode::InherentSize,
+                            axis: RequestedAxis::Both,
+                            known_dimensions: Size::new(
+                                Some(it.target_size.width),
+                                Some(it.target_size.height),
+                            ),
+                            parent_size: final_parent_inner,
+                            available_space: Size::new(
+                                AvailableSpace::Definite(it.target_size.width),
+                                AvailableSpace::Definite(it.target_size.height),
+                            ),
+                            vertical_margins_are_collapsible: (false, false),
+                        },
+                    );
+                    it.content_size = out.content_size;
+                    it.baseline = out.first_baselines.y.unwrap_or(stretched);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Main-axis alignment (margin: auto + justify-content) & Cross-axis alignment
+    // -----------------------------------------------------------------------
+    let justify_content = style.justify_content.unwrap_or(JustifyContent::FlexStart);
+
+    // Position flex lines along cross axis
+    let sum_lines_cross: f32 = lines.iter().map(|l| l.cross_size).sum();
+    let total_cross_gaps = if lines.len() > 1 {
+        cross_gap * ((lines.len() - 1) as f32)
+    } else {
+        0.0
+    };
+    let cross_free_space = final_inner_cross - sum_lines_cross - total_cross_gaps;
+    let (line_start_off, line_gap_step) = compute_alignment_offset(
+        cross_free_space,
+        lines.len(),
+        cross_gap,
+        align_content,
+        true,
+        is_wrap_reverse,
+    );
+
+    if is_wrap_reverse {
+        let mut cursor_cross = pb.cross_start(is_row) + final_inner_cross - line_start_off;
+        for line in &mut lines {
+            cursor_cross -= line.cross_size;
+            line.offset_cross = cursor_cross;
+            cursor_cross -= line_gap_step;
+        }
+    } else {
+        let mut cursor_cross = pb.cross_start(is_row) + line_start_off;
+        for line in &mut lines {
+            line.offset_cross = cursor_cross;
+            cursor_cross += line.cross_size + line_gap_step;
+        }
+    }
+
+    // Position items within each line
+    let mut first_baseline: Option<f32> = None;
+    let mut content_size = Size::ZERO;
+
+    for line in &lines {
+        let count = line.end - line.start;
+        let line_items = &mut items[line.start..line.end];
+        let total_gaps = if count > 1 {
+            main_gap * ((count - 1) as f32)
+        } else {
+            0.0
+        };
+        let used_main: f32 = line_items
+            .iter()
+            .map(|it| it.outer_target_size.main(is_row))
+            .sum::<f32>()
+            + total_gaps;
+        let remaining_main = final_inner_main - used_main;
+
+        // Count auto main margins
+        let auto_main_count: usize = line_items
+            .iter()
+            .map(|it| {
+                (it.margin_is_auto.main_start(is_row, is_reverse) as usize)
+                    + (it.margin_is_auto.main_end(is_row, is_reverse) as usize)
+            })
+            .sum();
+
+        let (start_off, gap_step) = if auto_main_count > 0 && remaining_main > 0.0 {
+            let per_margin = remaining_main / (auto_main_count as f32);
+            for it in line_items.iter_mut() {
+                if it.margin_is_auto.main_start(is_row, is_reverse) {
+                    set_main_start_margin(&mut it.resolved_margin, is_row, is_reverse, per_margin);
+                }
+                if it.margin_is_auto.main_end(is_row, is_reverse) {
+                    set_main_end_margin(&mut it.resolved_margin, is_row, is_reverse, per_margin);
+                }
+            }
+            (0.0, main_gap)
+        } else {
+            compute_alignment_offset(
+                remaining_main,
+                count,
+                main_gap,
+                justify_content,
+                true,
+                is_reverse,
+            )
+        };
+
+        // Compute baseline reference for row lines
+        let max_ascent = if is_row {
+            line_items
+                .iter()
+                .filter(|it| it.align_self == AlignItems::Baseline)
+                .fold(0.0f32, |acc, it| acc.max(it.margin.top + it.baseline))
+        } else {
+            0.0
+        };
+
+        // Main-axis cursor placement
+        if is_reverse {
+            let mut cursor_main = pb.main_end(is_row, true) + final_inner_main - start_off;
+            for it in line_items.iter_mut() {
+                let m_start = it.resolved_margin.main_start(is_row, true);
+                let m_end = it.resolved_margin.main_end(is_row, true);
+                let main_sz = it.target_size.main(is_row);
+                cursor_main -= m_start + main_sz;
+                it.offset_main = cursor_main;
+                cursor_main -= m_end + gap_step;
+            }
+        } else {
+            let mut cursor_main = pb.main_start(is_row, false) + start_off;
+            for it in line_items.iter_mut() {
+                let m_start = it.resolved_margin.main_start(is_row, false);
+                let m_end = it.resolved_margin.main_end(is_row, false);
+                let main_sz = it.target_size.main(is_row);
+                it.offset_main = cursor_main + m_start;
+                cursor_main += m_start + main_sz + m_end + gap_step;
+            }
+        }
+
+        // Cross-axis item placement within line
+        for it in line_items.iter_mut() {
+            let cross_sz = it.target_size.cross(is_row);
+            let auto_cs = it.margin_is_auto.cross_start(is_row);
+            let auto_ce = it.margin_is_auto.cross_end(is_row);
+            let free_cross = line.cross_size
+                - cross_sz
+                - it.resolved_margin.cross_start(is_row)
+                - it.resolved_margin.cross_end(is_row);
+
+            let rel_cross = if (auto_cs || auto_ce) && free_cross > 0.0 {
+                match (auto_cs, auto_ce) {
+                    (true, true) => {
+                        let m = free_cross * 0.5;
+                        set_cross_margins(&mut it.resolved_margin, is_row, Some(m), Some(m));
+                        m
+                    }
+                    (true, false) => {
+                        set_cross_margins(&mut it.resolved_margin, is_row, Some(free_cross), None);
+                        free_cross
+                    }
+                    (false, true) => {
+                        set_cross_margins(&mut it.resolved_margin, is_row, None, Some(free_cross));
+                        it.resolved_margin.cross_start(is_row)
+                    }
+                    (false, false) => it.resolved_margin.cross_start(is_row),
+                }
+            } else if is_row && it.align_self == AlignItems::Baseline {
+                max_ascent - it.baseline
+            } else {
+                let aligned = align_item_offset(free_cross, it.align_self, is_wrap_reverse);
+                it.resolved_margin.cross_start(is_row) + aligned
+            };
+
+            it.offset_cross = line.offset_cross + rel_cross;
+
+            // Relative positioning inset adjustment
+            let rel_dx = it
+                .inset
+                .left
+                .or_else(|| it.inset.right.map(|r| -r))
+                .unwrap_or(0.0);
+            let rel_dy = it
+                .inset
+                .top
+                .or_else(|| it.inset.bottom.map(|b| -b))
+                .unwrap_or(0.0);
+
+            let loc = if is_row {
+                Point::new(it.offset_main + rel_dx, it.offset_cross + rel_dy)
+            } else {
+                Point::new(it.offset_cross + rel_dx, it.offset_main + rel_dy)
+            };
+
+            if first_baseline.is_none() {
+                first_baseline = Some(loc.y + it.baseline);
+            }
+
+            view.set_unrounded_layout(
+                it.node,
+                Layout {
+                    order: it.order,
+                    location: loc,
+                    size: it.target_size,
+                    content_size: it.content_size,
+                    scrollbar_size: it.scrollbar_size,
+                    border: it.border,
+                    padding: it.padding,
+                    margin: it.resolved_margin,
+                },
+            );
+
+            let contrib = compute_content_size_contribution(
+                loc,
+                it.target_size,
+                it.content_size,
+                it.overflow,
+            );
+            content_size = content_size.max(contrib);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Lay out Position::Absolute children against padding box
+    // -----------------------------------------------------------------------
+    let pad_origin = Point::new(border.left, border.top);
+    let pad_size = Size::new(
+        (container_size.width - border.horizontal_sum()).max(0.0),
+        (container_size.height - border.vertical_sum()).max(0.0),
+    );
+    let static_pos = Point::new(border.left, border.top);
+    let main_static_align = justify_to_align_items(justify_content, is_reverse);
+    for &(child, order) in &abs_children {
+        let cstyle = view.style(child).clone();
+        let cross_static_align = cstyle.align_self.unwrap_or(default_align_items);
+        let (align_x, align_y) = if is_row {
+            (main_static_align, cross_static_align)
+        } else {
+            (cross_static_align, main_static_align)
+        };
+        let contrib = layout_absolute_child(
+            view,
+            child,
+            order,
+            AbsoluteContext {
+                area_origin: pad_origin,
+                area_size: pad_size,
+                static_pos,
+                fallback_align_x: align_x,
+                fallback_align_y: align_y,
+            },
+        );
+        content_size = content_size.max(contrib);
+    }
+
+    // Suppress unused helper warning if maybe_max is not needed
+    let _ = maybe_max;
+
+    LayoutOutput::from_sizes_and_baselines(
+        container_size,
+        content_size,
+        Point {
+            x: None,
+            y: first_baseline,
+        },
+    )
+}
+
+#[inline]
+fn set_main_start_margin(margin: &mut Edges<f32>, is_row: bool, is_reverse: bool, val: f32) {
+    match (is_row, is_reverse) {
+        (true, false) => margin.left = val,
+        (true, true) => margin.right = val,
+        (false, false) => margin.top = val,
+        (false, true) => margin.bottom = val,
+    }
+}
+
+#[inline]
+fn set_main_end_margin(margin: &mut Edges<f32>, is_row: bool, is_reverse: bool, val: f32) {
+    match (is_row, is_reverse) {
+        (true, false) => margin.right = val,
+        (true, true) => margin.left = val,
+        (false, false) => margin.bottom = val,
+        (false, true) => margin.top = val,
+    }
+}
+
+#[inline]
+fn set_cross_margins(margin: &mut Edges<f32>, is_row: bool, start: Option<f32>, end: Option<f32>) {
+    if is_row {
+        if let Some(s) = start {
+            margin.top = s;
+        }
+        if let Some(e) = end {
+            margin.bottom = e;
+        }
+    } else {
+        if let Some(s) = start {
+            margin.left = s;
+        }
+        if let Some(e) = end {
+            margin.right = e;
+        }
+    }
+}
+
+#[inline]
+fn justify_to_align_items(justify: JustifyContent, is_reverse: bool) -> AlignItems {
+    match justify {
+        AlignContent::Start => AlignItems::Start,
+        AlignContent::End => AlignItems::End,
+        AlignContent::FlexStart | AlignContent::Stretch | AlignContent::SpaceBetween => {
+            if is_reverse {
+                AlignItems::End
+            } else {
+                AlignItems::Start
+            }
+        }
+        AlignContent::FlexEnd => {
+            if is_reverse {
+                AlignItems::Start
+            } else {
+                AlignItems::End
+            }
+        }
+        AlignContent::Center | AlignContent::SpaceAround | AlignContent::SpaceEvenly => {
+            AlignItems::Center
+        }
+    }
+}
