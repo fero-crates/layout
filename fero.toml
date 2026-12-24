@@ -1,6 +1,6 @@
 [package]
 name = "layout"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, zero-dependency CSS Flexbox, Grid, and Block layout engine for immediate-mode and retained-mode GUIs in Fero"
 license = "MIT"
 repository = "https://github.com/fero-crates/layout"

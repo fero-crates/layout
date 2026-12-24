@@ -799,7 +799,7 @@ fn custom_external_tree_via_minimal_layout_view() {
         ],
     };
 
-    compute_root_layout(&mut dom, 0, definite(300.0, 60.0), true);
+    dom.compute_root_layout(0, definite(300.0, 60.0), true);
     assert_rect(dom.nodes[1].layout.rect(), 0.0, 0.0, 90.0, 60.0);
     assert_rect(dom.nodes[2].layout.rect(), 100.0, 0.0, 200.0, 60.0);
 }

@@ -34,7 +34,7 @@ pub trait LayoutView {
     /// Stores the final (rounded when rounding is enabled) [`Layout`] for `node`.
     fn set_layout(&mut self, node: Self::NodeId, layout: Layout);
 
-    /// Returns the unrounded [`Layout`] of `node` used as input to [`round_layout`].
+    /// Returns the unrounded [`Layout`] of `node` used as input to [`LayoutView::round_layout`].
     ///
     /// Defaults to [`LayoutView::layout`]. Retained-mode trees with caching should store unrounded
     /// layouts separately so re-rounding cached subtrees never accumulates rounding error.
@@ -74,49 +74,40 @@ pub trait LayoutView {
         let _ = (node, known_dimensions, available_space);
         Size::ZERO
     }
-}
 
-/// Computes layout for `root` and its entire subtree within `available_space`, optionally applying
-/// error-free pixel rounding when `round` is `true`.
-///
-/// # Examples
-/// ```fero
-/// use layout::prelude::*;
-///
-/// let mut tree: LayoutTree = LayoutTree::new();
-/// let root = tree.new_leaf(Style::default().size_px(100.0, 50.0));
-/// let out = compute_root_layout(
-///     &mut tree,
-///     root,
-///     Size::splat(AvailableSpace::Definite(400.0)),
-///     true,
-/// );
-/// assert_eq!(out.size, Size::new(100.0, 50.0));
-/// ```
-pub fn compute_root_layout<V: LayoutView + ?Sized>(
-    view: &mut V,
-    root: V::NodeId,
-    available_space: Size<AvailableSpace>,
-    round: bool,
-) -> LayoutOutput {
-    let output = compute::compute_root(view, root, available_space);
-    if round {
-        compute::round_layout(view, root);
+    /// Computes layout for `root` and its entire subtree within `available_space`, optionally
+    /// applying error-free pixel rounding when `round` is `true`.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use layout::prelude::*;
+    ///
+    /// let mut tree: LayoutTree = LayoutTree::new();
+    /// let root = tree.new_leaf(Style::default().size_px(100.0, 50.0));
+    /// let out = tree.compute_root_layout(root, Size::splat(AvailableSpace::Definite(400.0)), true);
+    /// assert_eq!(out.size, Size::new(100.0, 50.0));
+    /// ```
+    fn compute_root_layout(
+        &mut self,
+        root: Self::NodeId,
+        available_space: Size<AvailableSpace>,
+        round: bool,
+    ) -> LayoutOutput {
+        let output = compute::compute_root(self, root, available_space);
+        if round {
+            compute::round_layout(self, root);
+        }
+        output
     }
-    output
-}
 
-/// Computes layout for a single `node` given an explicit [`LayoutInput`].
-pub fn compute_node_layout<V: LayoutView + ?Sized>(
-    view: &mut V,
-    node: V::NodeId,
-    input: LayoutInput,
-) -> LayoutOutput {
-    compute::compute_cached_layout(view, node, input)
-}
+    /// Computes layout for a single `node` given an explicit [`LayoutInput`].
+    fn compute_node_layout(&mut self, node: Self::NodeId, input: LayoutInput) -> LayoutOutput {
+        compute::compute_cached_layout(self, node, input)
+    }
 
-/// Rounds unrounded layouts in the subtree rooted at `root` to integer pixel boundaries without
-/// introducing cumulative drift or 1px gaps between adjacent siblings.
-pub fn round_layout<V: LayoutView + ?Sized>(view: &mut V, root: V::NodeId) {
-    compute::round_layout(view, root);
+    /// Rounds unrounded layouts in the subtree rooted at `root` to integer pixel boundaries
+    /// without introducing cumulative drift or 1px gaps between adjacent siblings.
+    fn round_layout(&mut self, root: Self::NodeId) {
+        compute::round_layout(self, root);
+    }
 }

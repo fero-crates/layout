@@ -12,8 +12,8 @@
 //!     [`LayoutTree::mark_dirty`]).
 //! - **Low-level [`LayoutView`] trait**: Only five required methods (`child_count`, `child_at`,
 //!   `style`, `layout`, `set_layout`) plus optional caching and leaf `measure` hooks so external
-//!   DOM, ECS, or widget trees can invoke [`compute_root_layout`] directly with zero tree
-//!   duplication.
+//!   DOM, ECS, or widget trees can invoke [`LayoutView::compute_root_layout`] directly with zero
+//!   tree duplication.
 //! - **Full CSS Coverage**: Flexbox (row/column/reverse, wrap, grow/shrink/basis, align/justify,
 //!   baseline, gap, auto margins, aspect ratio), CSS Grid (`px`/`%`/`fr`/`auto`/`min-content`/
 //!   `max-content`/`fit-content`/`minmax`/`repeat(N | auto-fill | auto-fit)`, explicit & negative
@@ -81,7 +81,7 @@ pub use style::{
     track_px,
 };
 pub use tree::{LayoutError, LayoutTree, NodeId};
-pub use view::{LayoutView, compute_node_layout, compute_root_layout, round_layout};
+pub use view::LayoutView;
 
 /// Curated imports for constructing styles, trees, and running layout computation.
 pub mod prelude {
@@ -91,7 +91,7 @@ pub mod prelude {
         JustifyContent, JustifyItems, JustifySelf, Layout, LayoutCache, LayoutError, LayoutTree,
         LayoutView, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizing, MinTrackSizing,
         NodeId, Overflow, Point, Position, Rect, Size, Style, TextAlign, TrackRepeat, TrackSizing,
-        auto, compute_root_layout, fr, lp_pct, lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px,
-        repeat, track_auto, track_pct, track_px,
+        auto, fr, lp_pct, lp_px, lpa_auto, lpa_pct, lpa_px, minmax, pct, px, repeat, track_auto,
+        track_pct, track_px,
     };
 }
