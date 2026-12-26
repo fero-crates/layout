@@ -27,6 +27,18 @@ impl LengthPercentage {
     /// Zero length (`0px`).
     pub const ZERO: LengthPercentage = LengthPercentage::Px(0.0);
 
+    /// Creates a fixed pixel length ([`LengthPercentage::Px`]).
+    #[inline]
+    pub const fn px(val: f32) -> LengthPercentage {
+        LengthPercentage::Px(val)
+    }
+
+    /// Creates a percentage length ([`LengthPercentage::Percent`], where `0.5` = `50%`).
+    #[inline]
+    pub const fn percent(val: f32) -> LengthPercentage {
+        LengthPercentage::Percent(val)
+    }
+
     /// Resolves against an optional parent basis dimension, returning `None` if a percentage
     /// cannot be resolved against an indefinite parent.
     #[inline]
@@ -65,6 +77,24 @@ impl Default for LengthPercentageAuto {
 impl LengthPercentageAuto {
     /// Zero length (`0px`).
     pub const ZERO: LengthPercentageAuto = LengthPercentageAuto::Px(0.0);
+
+    /// Creates a fixed pixel length ([`LengthPercentageAuto::Px`]).
+    #[inline]
+    pub const fn px(val: f32) -> LengthPercentageAuto {
+        LengthPercentageAuto::Px(val)
+    }
+
+    /// Creates a percentage length ([`LengthPercentageAuto::Percent`], where `0.5` = `50%`).
+    #[inline]
+    pub const fn percent(val: f32) -> LengthPercentageAuto {
+        LengthPercentageAuto::Percent(val)
+    }
+
+    /// Creates an automatic length ([`LengthPercentageAuto::Auto`]).
+    #[inline]
+    pub const fn auto() -> LengthPercentageAuto {
+        LengthPercentageAuto::Auto
+    }
 
     /// Returns `true` if `self` is [`LengthPercentageAuto::Auto`].
     #[inline]
@@ -112,6 +142,24 @@ impl Default for Dimension {
 impl Dimension {
     /// Zero dimension (`0px`).
     pub const ZERO: Dimension = Dimension::Px(0.0);
+
+    /// Creates a fixed pixel dimension ([`Dimension::Px`]).
+    #[inline]
+    pub const fn px(val: f32) -> Dimension {
+        Dimension::Px(val)
+    }
+
+    /// Creates a percentage dimension ([`Dimension::Percent`], where `0.5` = `50%`).
+    #[inline]
+    pub const fn percent(val: f32) -> Dimension {
+        Dimension::Percent(val)
+    }
+
+    /// Creates an automatic dimension ([`Dimension::Auto`]).
+    #[inline]
+    pub const fn auto() -> Dimension {
+        Dimension::Auto
+    }
 
     /// Returns `true` if `self` is [`Dimension::Auto`].
     #[inline]
@@ -657,6 +705,50 @@ impl From<TrackSizing> for GridTrack {
     #[inline]
     fn from(track: TrackSizing) -> GridTrack {
         GridTrack::Single(track)
+    }
+}
+
+impl GridTrack {
+    /// Wraps a single [`TrackSizing`] definition as a [`GridTrack`].
+    #[inline]
+    pub const fn single(track: TrackSizing) -> GridTrack {
+        GridTrack::Single(track)
+    }
+
+    /// Creates a single fixed-pixel [`GridTrack`].
+    #[inline]
+    pub const fn px(val: f32) -> GridTrack {
+        GridTrack::Single(TrackSizing::px(val))
+    }
+
+    /// Creates a single percentage [`GridTrack`] (`0.5` = `50%`).
+    #[inline]
+    pub const fn percent(val: f32) -> GridTrack {
+        GridTrack::Single(TrackSizing::percent(val))
+    }
+
+    /// Creates a single `auto` [`GridTrack`].
+    #[inline]
+    pub const fn auto() -> GridTrack {
+        GridTrack::Single(TrackSizing::auto())
+    }
+
+    /// Creates a single flexible `fr` [`GridTrack`].
+    #[inline]
+    pub const fn fr(val: f32) -> GridTrack {
+        GridTrack::Single(TrackSizing::fr(val))
+    }
+
+    /// Creates a single `minmax(min, max)` [`GridTrack`].
+    #[inline]
+    pub const fn minmax(min: MinTrackSizing, max: MaxTrackSizing) -> GridTrack {
+        GridTrack::Single(TrackSizing::minmax(min, max))
+    }
+
+    /// Creates a repeating [`GridTrack`] (`repeat(repetition, tracks)`).
+    #[inline]
+    pub fn repeat(repetition: TrackRepeat, tracks: Vec<TrackSizing>) -> GridTrack {
+        GridTrack::Repeat(repetition, tracks)
     }
 }
 

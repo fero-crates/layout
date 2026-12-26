@@ -1,0 +1,161 @@
+//! Demonstrates zero-copy `LayoutView` integration on an external retained widget tree
+//! with per-node caching and custom leaf text measurement.
+
+use layout::{
+    AlignItems, AvailableSpace, Dimension, Edges, GridTrack, Layout, LayoutCache, LayoutView,
+    LengthPercentage, Size, Style,
+};
+
+struct Widget {
+    name: &'static str,
+    text: Option<&'static str>,
+    style: Style,
+    children: Vec<usize>,
+    unrounded: Layout,
+    layout: Layout,
+    cache: LayoutCache,
+}
+
+struct WidgetTree {
+    widgets: Vec<Widget>,
+}
+
+impl WidgetTree {
+    fn new() -> WidgetTree {
+        WidgetTree {
+            widgets: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, name: &'static str, text: Option<&'static str>, style: Style) -> usize {
+        let id = self.widgets.len();
+        self.widgets.push(Widget {
+            name,
+            text,
+            style,
+            children: Vec::new(),
+            unrounded: Layout::new(),
+            layout: Layout::new(),
+            cache: LayoutCache::new(),
+        });
+        id
+    }
+
+    fn add_child(&mut self, parent: usize, child: usize) {
+        self.widgets[parent].children.push(child);
+    }
+}
+
+impl LayoutView for WidgetTree {
+    type NodeId = usize;
+
+    fn child_count(&self, node: usize) -> usize {
+        self.widgets[node].children.len()
+    }
+
+    fn child_at(&self, node: usize, index: usize) -> usize {
+        self.widgets[node].children[index]
+    }
+
+    fn style(&self, node: usize) -> &Style {
+        &self.widgets[node].style
+    }
+
+    fn layout(&self, node: usize) -> Layout {
+        self.widgets[node].layout
+    }
+
+    fn set_layout(&mut self, node: usize, layout: Layout) {
+        self.widgets[node].layout = layout;
+    }
+
+    fn unrounded_layout(&self, node: usize) -> Layout {
+        self.widgets[node].unrounded
+    }
+
+    fn set_unrounded_layout(&mut self, node: usize, layout: Layout) {
+        self.widgets[node].unrounded = layout;
+        self.widgets[node].layout = layout;
+    }
+
+    fn cache_mut(&mut self, node: usize) -> Option<&mut LayoutCache> {
+        Some(&mut self.widgets[node].cache)
+    }
+
+    fn measure(
+        &mut self,
+        node: usize,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> Size<f32> {
+        let Some(text) = self.widgets[node].text else {
+            return Size::ZERO;
+        };
+        // Simple monospace text measurement: 8px per character, 20px line height.
+        let chars = text.len().max(1);
+        let char_w = 8.0f32;
+        let line_h = 20.0f32;
+        let max_w = known_dimensions
+            .width
+            .or_else(|| available_space.width.into_option());
+        let natural_w = (chars as f32) * char_w;
+        let width = max_w.map_or(natural_w, |mw| natural_w.min(mw));
+        let chars_per_line = ((width / char_w).floor() as usize).max(1);
+        let lines = (chars + chars_per_line - 1) / chars_per_line;
+        Size::new(width, (lines as f32) * line_h)
+    }
+}
+
+fn main() {
+    let mut ui = WidgetTree::new();
+
+    let root = ui.push(
+        "card",
+        None,
+        Style::grid()
+            .size_px(320.0, 140.0)
+            .padding_px(12.0)
+            .gap_px(12.0)
+            .grid_columns(vec![GridTrack::px(64.0), GridTrack::fr(1.0)])
+            .grid_rows(vec![GridTrack::fr(1.0)]),
+    );
+
+    let avatar = ui.push("avatar", None, Style::default().size_px(64.0, 64.0));
+
+    let mut body_style = Style::column().gap_px(6.0).align(AlignItems::FlexStart);
+    body_style.padding = Edges::xy(LengthPercentage::px(4.0), LengthPercentage::ZERO);
+    let body = ui.push("body", None, body_style);
+
+    let title = ui.push(
+        "title",
+        Some("Zero-copy LayoutView"),
+        Style::default().height(Dimension::auto()),
+    );
+    let summary = ui.push(
+        "summary",
+        Some("Computes Flexbox and CSS Grid directly on your own retained tree."),
+        Style::default(),
+    );
+
+    ui.add_child(body, title);
+    ui.add_child(body, summary);
+    ui.add_child(root, avatar);
+    ui.add_child(root, body);
+
+    ui.compute_root_layout(
+        root,
+        Size::new(
+            AvailableSpace::Definite(320.0),
+            AvailableSpace::Definite(140.0),
+        ),
+        true,
+    );
+
+    for widget in ui.widgets.iter() {
+        let r = widget.layout.rect();
+        println!(
+            "{:<8} -> x={:>5.1}, y={:>5.1}, w={:>5.1}, h={:>5.1}",
+            widget.name, r.x, r.y, r.width, r.height
+        );
+    }
+}

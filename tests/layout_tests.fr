@@ -803,3 +803,43 @@ fn custom_external_tree_via_minimal_layout_view() {
     assert_rect(dom.nodes[1].layout.rect(), 0.0, 0.0, 90.0, 60.0);
     assert_rect(dom.nodes[2].layout.rect(), 100.0, 0.0, 200.0, 60.0);
 }
+
+#[test]
+fn associated_sizing_and_track_constructors() {
+    assert_eq!(Dimension::px(42.0), Dimension::Px(42.0));
+    assert_eq!(Dimension::percent(0.5), Dimension::Percent(0.5));
+    assert_eq!(Dimension::auto(), Dimension::Auto);
+
+    assert_eq!(LengthPercentage::px(12.0), LengthPercentage::Px(12.0));
+    assert_eq!(
+        LengthPercentage::percent(0.25),
+        LengthPercentage::Percent(0.25)
+    );
+
+    assert_eq!(
+        LengthPercentageAuto::px(8.0),
+        LengthPercentageAuto::Px(8.0)
+    );
+    assert_eq!(
+        LengthPercentageAuto::percent(0.75),
+        LengthPercentageAuto::Percent(0.75)
+    );
+    assert_eq!(LengthPercentageAuto::auto(), LengthPercentageAuto::Auto);
+
+    assert_eq!(GridTrack::px(100.0), track_px(100.0));
+    assert_eq!(GridTrack::percent(0.5), track_pct(0.5));
+    assert_eq!(GridTrack::auto(), track_auto());
+    assert_eq!(GridTrack::fr(2.0), fr(2.0));
+    assert_eq!(
+        GridTrack::minmax(MinTrackSizing::Px(50.0), MaxTrackSizing::Fr(1.0)),
+        minmax(MinTrackSizing::Px(50.0), MaxTrackSizing::Fr(1.0))
+    );
+    assert_eq!(
+        GridTrack::repeat(TrackRepeat::Count(3), vec![TrackSizing::fr(1.0)]),
+        repeat(TrackRepeat::Count(3), vec![TrackSizing::fr(1.0)])
+    );
+    assert_eq!(
+        GridTrack::single(TrackSizing::min_content()),
+        GridTrack::Single(TrackSizing::min_content())
+    );
+}
